@@ -3,7 +3,7 @@
 version: 2
 updates:
   - package-ecosystem: "cargo"
-    # 根 workspace,覆盖全部成员(crates/* + src-tauri + xtask),读根 Cargo.lock
+    # 根 workspace,覆盖全部 headless Rust 成员(crates/* + xtask),读根 Cargo.lock
     directory: "/"
     schedule:
       interval: "weekly"
@@ -40,8 +40,8 @@ updates:
           - "version-update:semver-minor"
           - "version-update:semver-major"
       # getrandom 0.3+ 移除顶层 getrandom() 函数(→ fill())并改了 Error 构造 API
-      # (cloud_code.rs 用了 0.3+ 已删的 Error::from(NonZeroU32)),涉及 src-tauri
-      # 安全关键 gateway key 生成等 ~18 处调用(见 #378 / MOC-167)。0.2 仍在维护、
+      # (cloud_code.rs 用了 0.3+ 已删的 Error::from(NonZeroU32)),涉及当前 headless
+      # workspace 多处安全关键随机数调用(见 #378 / MOC-167)。0.2 仍在维护、
       # 无 CVE、零功能收益 → risk>benefit,挡住直接依赖 0.2→0.3/0.4 的迁移。用
       # update-types 只挡 minor/major、放行 patch:0.2.x 仍走 everything-else,且
       # lockfile 里 tempfile/uuid 已带 transitive getrandom 0.3.4 / 0.4.2,其 patch

@@ -116,23 +116,6 @@
   > 智谱 GLM (Z.AI) — `llms/zai/chat/transformation.py:36-58` `get_supported_openai_params` 只承认 `thinking` 字段。
   > MiniMax M2.x — `llms/minimax/chat/transformation.py:87-102` `get_supported_openai_params` 只承认 `thinking` + `reasoning_split`。
 
-## tauri-apps/tauri
-
-- **Link**: https://tauri.app · https://github.com/tauri-apps/tauri
-- **License**: Apache-2.0 / MIT(双 license)
-- **借鉴形式**: 架构基座(框架依赖,非严格"借鉴")
-- **首次借鉴 PR / 时间**: v2.x 重写时引入(替换 v1.x 的 Electron 壳)
-- **借鉴清单**:
-  - Tauri v2 桌面应用框架 → 整个 `src-tauri/` 树
-  - 自定义 URI scheme `cas://localhost/` → in-process axum router 模式(借助 `register_asynchronous_uri_scheme_protocol`) → `src-tauri/src/main.rs`(`.register_asynchronous_uri_scheme_protocol("cas", ...)`)
-  - `tauri-plugin-single-instance` 单实例 → `src-tauri/src/main.rs` setup chain
-  - `tauri-plugin-shell` 跨平台进程管理 → 同上
-- **本项目差异 / 扩展**:
-  - cas:// 协议把 Tauri webview 跟内嵌 axum router 拼成"in-process HTTP",前端 fetch 不出 webview 沙箱,免 CORS / 免本机端口监听
-  - frontend 直接 `include_dir!` 进二进制,运行时零文件依赖
-- **同步策略**: Tauri 主线版本升级走 `cargo update -p tauri` + 跑 CI(workspace check + Tauri check)
-- **关联 PR / followup**: 整个 v2 架构迁移历史在 git log;v1→v2 切换是分水岭 commit
-
 ## openai/codex
 
 - **Link**: https://github.com/openai/codex

@@ -4,7 +4,7 @@
 resolver = "2"
 members = [
     "crates/http",
-    "src-tauri",
+    "crates/headless",
     "crates/registry",
     "crates/proxy",
     "crates/adapters",

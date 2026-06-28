@@ -16,7 +16,7 @@
 
    **b. 任务完成 → 提交 + 创建 PR + Review**
    - 完成开发后 push 到远端分支，创建 PR 并进行 review。后台监测 PR 状态（CI checks、review threads、merge state），出现失败或阻塞时主动处理。
-   - **微改动不立即开 PR**：1 行 yaml / typo / dep bump / README link 等微改动**不**立即开 PR，攒到下一任务搭车，或累 ≥ 5 条 / ≥ 7 天起 `chore: misc micro-fixes` PR（每个 PR CI 跑 Rust Tauri check 5–15 min，减少资源浪费）。
+   - **微改动不立即开 PR**：1 行 yaml / typo / dep bump / README link 等微改动**不**立即开 PR，攒到下一任务搭车，或累 ≥ 5 条 / ≥ 7 天起 `chore: misc micro-fixes` PR（每个 PR CI 跑 headless Rust check 2–10 min，减少资源浪费）。
    - **README 同 PR 更新**：影响用户可见行为的 PR 前必须同步改 `README.md` / `README.en.md`，跟代码同 PR 提交，不要事后单独发 README PR。
    - **上游借鉴致谢**：借鉴上游开源项目（litellm / AiMaMi 等）代码 / prompt / 架构时，README 中英致谢段同 PR 加注明，不要漏不要事后补。
    - **PR `BLOCKED` 时必查 unresolved review threads**：CI 全绿但 `mergeStateStatus=BLOCKED` 多半是 `chatgpt-codex-connector` / `devin-ai-integration` 留了 unresolved review thread + 仓库开启 `required_conversation_resolution=true`。用 GraphQL 查 `reviewThreads`，反馈已在后续 commit 处理 → `addPullRequestReviewThreadReply` + `resolveReviewThread` mutation 关闭。**禁止用 `--admin` 跳保护。**
@@ -34,8 +34,7 @@
    - **e0. （stacked PR only）解耦 child PR base**：merge 前若存在以本 PR head branch 为 base 的 open child PR，必须先 `gh pr edit <child> --base main`。否则 `gh pr merge --squash --delete-branch` 删 head branch 时 GitHub **会自动关闭** child PR（不是改 base，是 CLOSED + base ref 不存在），补救需 4 步 API mutation 重建 ref → reopen → 改 base → 删 ref。
    - **e1. Rebase**：先对目标分支执行 `rebase`；若无冲突或冲突少且简单，AI 自行解决后继续；若冲突较多或涉及复杂逻辑 / 重要决策，必须向用户提供解决方案并获得确认后再执行，**禁止自行决定修改方向**。**特殊情况**：child PR base 已被 squash 进 main 时 rebase 大概率假冲突（squash merge 不是 patch-identical 原始 commits）→ `git rebase --abort` → `git reset --hard origin/main` → cherry-pick 该 PR 独有 commits，**不要硬继续 rebase**。
    - **e2. Merge + 远端 silent delete verify**：`gh pr merge <PR#> --squash --delete-branch` 后必须验证远端 ref 真删 —— **不能直接看 `git ls-remote` 的 exit code**（连接成功即 0，跟 ref 存不存在无关），改用 `git ls-remote --heads --exit-code origin <branch>`（ref 不存在时 exit 2）**或** `[ "$(git ls-remote --heads origin <branch> | wc -l)" -eq 0 ]`（stdout 0 行 = ref 不存在）；残留时手动 `git push origin --delete <branch>`（worktree 锁本地分支时 gh 也 skip remote delete，silent failure）。
-   - **e3. 本地清理**：`git worktree remove <path>` → `git branch -D <branch>` → `git worktree prune` → 清理 `src-tauri/target/release/bundle/macos/` 等 build 残留。
+   - **e3. 本地清理**：`git worktree remove <path>` → `git branch -D <branch>` → `git worktree prune` → 清理 `target/`、`dist/`、`.tmp/` 等本地产物残留。
    - **e4. 回归 main + 同步**：`git checkout main` → `git pull --ff-only origin main`。
-   - **e5. `.app` build + 转主仓 `dist/mac/`（必须 `test ` 前缀）**：主仓 main 跑 `make mac-app` 输出 `dist/mac/Codex App Transfer.app` → rename 为 `dist/mac/test Codex App Transfer.app`（`test ` 前缀避免跟 `/Applications/Codex App Transfer.app` 用户正式版同名，Dock / Cmd-Tab 可区分）→ `pkill -f "Codex App Transfer"` 强 kill 旧 instance → `open "dist/mac/test Codex App Transfer.app"`（不 pkill 看的是旧 binary）。**绝不**擅动 `/Applications/Codex App Transfer.app`（用户正式版）。
+   - **e5. headless smoke build**：主仓 main 跑 `make headless-bin`，必要时再用 `target/release/codex-app-transfer-headless --help` 或 `cargo run -p codex-app-transfer-headless -- --help` 做最小 smoke verify。
    - **e6. 关联 issue + Linear followup 更新**：`gh issue view <ISSUE#> --json state,closedByPullRequestsReferences` 验证是否被 PR `Closes #N` 自动关，否则手动 `gh issue close <N>`。**Linear followup（workspace Mochance / team Mochance / label Improvement）跟 GitHub issue 是两套独立系统**：本次 PR 实施掉的 Linear issue（MOC-N）用 `mcp__linear__save_issue` 改 `state=Done`，并在 issue body 末尾追加 resolved PR 链接。（历史 `docs/followup-tracker.md` 制度 2026-05-24 起停用，新工作流不再写本地 .md。`docs/` 整目录已 gitignored。）
-

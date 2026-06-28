@@ -1,7 +1,7 @@
 [package]
 name = "xtask"
 version = "0.1.0"
-description = "Internal cleanup tooling: fixture generation + release bundle (Phase 3 port of scripts/*.py)"
+description = "Internal cleanup tooling: registry fixture generation"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,11 +23,3 @@ indexmap = { version = "2", features = ["serde"] }
 
 # gen-fixtures 直接复用 registry crate 的 schema + 内置预设数据
 codex-app-transfer-registry = { path = "../crates/registry" }
-
-# release-bundle 子命令依赖 (Phase 3 Commit D):
-# rsa "pem" feature 启用 PKCS#8 PEM 编解码; sha2 "oid" feature 让 Pkcs1v15Sign::new::<Sha256> 编译过.
-rsa = { version = "0.9", features = ["sha2", "pem"] }
-sha2 = { version = "0.10", features = ["oid"] }
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-regex = "1"

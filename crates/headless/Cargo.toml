@@ -1,0 +1,28 @@
+[package]
+name = "codex-app-transfer-headless"
+version = "0.1.0"
+description = "Headless wrapper CLI + MCP entrypoint for Codex App Transfer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "codex-app-transfer-headless"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["http1", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+codex-app-transfer-adapters = { path = "../adapters" }
+codex-app-transfer-http = { path = "../http" }
+codex-app-transfer-proxy = { path = "../proxy" }
+codex-app-transfer-registry = { path = "../registry" }
+
+[dev-dependencies]
+tempfile = "3"

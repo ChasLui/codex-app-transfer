@@ -1,7 +1,9 @@
 # 架构设计与协议添加规则
 
 > 适用范围：`crates/adapters` 及与协议转换相关的转发路径。  
-> 当前状态：基于 Phase 5 Anthropic Messages PR 实际代码结构整理。
+> 当前状态：基于 headless-only 主线的实际代码结构整理。  
+> 说明：本文若提到 provider 配置 / alias / 管理面，指当前仓库仍保留的配置与兼容层，
+> 不代表旧 GUI / Tauri 前端仍存在。
 
 ## 1. 当前架构设计（落地版）
 
@@ -108,16 +110,24 @@
 
 协议相关改动合入前至少满足：
 
-- `cargo fmt --all`
-- `cargo test -p codex-app-transfer-adapters`
-- 必要时：`cargo check --workspace`
+- 开发期定向验证：
+  - `cargo test -p codex-app-transfer-adapters`
+  - 必要时 `cargo test -p codex-app-transfer-proxy`
+  - 必要时 `cargo test -p codex-app-transfer-headless`
+- 合入前仓库级质量门禁：
+  - `cargo fmt --all -- --check`
+  - `cargo check --workspace --all-targets`
+  - `cargo test --workspace --no-fail-fast`
+  - `cargo run -p xtask --release -- gen-fixtures`
+  - `git diff --exit-code -- tests/replay/fixtures/registry/`
+  - `python3 scripts/check_acknowledgements.py`
 - 新增协议需有对应 mapper/adapter 回归测试，不得只改实现不补测试
-- 如果新增协议同时暴露到 provider UI，还需覆盖：
+- 如果新增协议同时暴露到 provider 配置/兼容面，还需覆盖：
   - provider `apiFormat` 归一化；
   - provider connection test URL/body/header；
   - model list endpoint 推导；
   - responses 协议的 passthrough mapper 注册（`responses` / `openai_responses` → `ResponsesPassthroughMapper`，不再需要 direct-mode bypass guard，MOC-234 已移除该机制）；
-  - 前端保存 canonical 值和旧配置别名显示。
+  - 配置保存的 canonical 值与旧别名兼容显示/解析。
 
 ## 5. 例外处理机制
 

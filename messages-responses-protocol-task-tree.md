@@ -1,5 +1,10 @@
 # Messages <=> Responses 任务推进树
 
+> 历史任务记录：本文件保留协议改造期间的阶段日志。文中出现的 `UI` /
+> `frontend` / `Tauri` / provider 页面等字样，描述的是当时分支的兼容面与
+> 验证背景，不代表当前主仓又回到了 GUI 形态。当前仓库基线请以
+> `README.md`、`README.en.md`、`ONBOARDING.md` 为准。
+>
 > 当前任务: 为 Claude 系列模型新增 `anthropic_messages` 协议适配。
 > 方案文档: `docs/plans/2026-05-13-messages-responses-protocol.md`
 > 当前状态: P13 已将 `anthropic_messages` 请求侧主链路改为 Responses -> Anthropic Messages 直接转换;真实 Claude 验证因本机没有可用 Anthropic/Claude secret 或 provider 暂时阻塞。Claude preset 仍等待真实验证后再添加。

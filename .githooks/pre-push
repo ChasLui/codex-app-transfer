@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MOC-138 Tier 3: 本地 push 门禁 —— 镜像 .github/workflows/ci.yml 的
-# rust-fast-check 那一层,让「本地绿 ⇒ CI 快车道绿」语义一致,push 前
-# 5~120s 内挡住 fmt / 编译 / 单测 失败,不用等 CI 来回。
+# headless Rust workspace 快车道,让「本地绿 ⇒ CI 快车道绿」语义一致,
+# push 前 5~120s 内挡住 fmt / 编译 / 单测失败,不用等 CI 来回。
 #
 # 注: 故意不含 CI rust-fast-check 的第 4 步 `xtask gen-fixtures` 反向 diff
 # —— 那步 `--release` 编译太重会拖慢每次 push,且只在改 registry fixtures
@@ -30,13 +30,13 @@ if ! cargo fmt --all -- --check; then
   exit 1
 fi
 
-# 2/3 workspace check(排除 src-tauri,跟 ci.yml fast 车道一致,免装 webkit2gtk)
-echo "[2/3] cargo check --workspace --all-targets --exclude codex-app-transfer"
-cargo check --workspace --all-targets --exclude codex-app-transfer
+# 2/3 workspace check
+echo "[2/3] cargo check --workspace --all-targets"
+cargo check --workspace --all-targets
 
 # 3/3 workspace test(#[ignore] 的 CF 网络测试默认不跑 → hook 不触网)
-echo "[3/3] cargo test --workspace --no-fail-fast --exclude codex-app-transfer"
-cargo test --workspace --no-fail-fast --exclude codex-app-transfer
+echo "[3/3] cargo test --workspace --no-fail-fast"
+cargo test --workspace --no-fail-fast
 
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 

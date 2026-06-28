@@ -4,7 +4,6 @@
 build/
 dist/
 release/
-.release-signing/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -13,6 +12,5 @@ backend/
 scripts/__pycache__/
 docs/litellm/
 docs/plan/
-src-tauri/gen/
 feedback-worker/.wrangler/
 **/.DS_Store
