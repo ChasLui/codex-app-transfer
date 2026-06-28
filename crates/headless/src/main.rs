@@ -301,7 +301,7 @@ fn tool_error(id: Value, message: &str) -> Value {
     })
 }
 
-fn write_json_line(stdout: &mut std::io::Stdout, value: &Value) -> Result<()> {
+fn write_json_line<W: Write>(stdout: &mut W, value: &Value) -> Result<()> {
     serde_json::to_writer(&mut *stdout, value).context("failed to encode JSON-RPC response")?;
     stdout
         .write_all(b"\n")
@@ -323,7 +323,66 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::*;
+    use tempfile::tempdir;
+
+    fn test_config_with_backend(backend: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.settings.web_fetch_backend = backend.to_owned();
+        cfg
+    }
+
+    fn write_config(cfg: &Config) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(cfg).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn cli_parses_serve_flags() {
+        let cli = Cli::try_parse_from([
+            "codex-app-transfer-headless",
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "19090",
+            "--config",
+            "/tmp/config.json",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Command::Serve { host, port, config } => {
+                assert_eq!(host, "0.0.0.0");
+                assert_eq!(port, 19090);
+                assert_eq!(config, Some(PathBuf::from("/tmp/config.json")));
+            }
+            _ => panic!("expected serve command"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_mcp_stdio_subcommand() {
+        let cli = Cli::try_parse_from([
+            "codex-app-transfer-headless",
+            "mcp",
+            "serve-webfetch",
+            "--config",
+            "/tmp/webfetch.json",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Command::Mcp {
+                command: McpCommand::ServeWebfetch { config },
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/webfetch.json")));
+            }
+            _ => panic!("expected mcp serve-webfetch command"),
+        }
+    }
 
     #[test]
     fn truncate_keeps_short_strings() {
@@ -335,5 +394,177 @@ mod tests {
         let out = truncate("abcdef", 3);
         assert!(out.starts_with("abc"));
         assert!(out.contains("truncated to 3 chars"));
+    }
+
+    #[test]
+    fn truncate_counts_unicode_chars() {
+        let out = truncate("你好世界", 2);
+        assert!(out.starts_with("你好"));
+        assert!(out.contains("truncated to 2 chars from 4"));
+    }
+
+    #[test]
+    fn load_config_reads_valid_file() {
+        let (_dir, path) = write_config(&test_config_with_backend("headless"));
+        let cfg = load_config(Some(&path)).unwrap();
+        assert_eq!(cfg.settings.web_fetch_backend, "headless");
+    }
+
+    #[test]
+    fn current_backend_reads_configured_backend() {
+        let (_dir, path) = write_config(&test_config_with_backend("wreq"));
+        assert_eq!(current_backend(Some(&path)), WebFetchBackend::Wreq);
+    }
+
+    #[test]
+    fn current_backend_falls_back_for_invalid_or_missing_config() {
+        let (_dir, invalid_path) = write_config(&test_config_with_backend("off"));
+        assert_eq!(current_backend(Some(&invalid_path)), WebFetchBackend::Auto);
+
+        let missing = PathBuf::from("/definitely/missing/config.json");
+        assert_eq!(current_backend(Some(&missing)), WebFetchBackend::Auto);
+    }
+
+    #[test]
+    fn write_json_line_emits_json_with_newline() {
+        let mut stdout = Vec::new();
+        write_json_line(&mut stdout, &json!({"jsonrpc":"2.0","id":1})).expect("write json line");
+        let raw = String::from_utf8(stdout).unwrap();
+        assert!(raw.ends_with('\n'));
+        let parsed: Value = serde_json::from_str(raw.trim_end()).unwrap();
+        assert_eq!(parsed, json!({"jsonrpc":"2.0","id":1}));
+    }
+
+    #[tokio::test]
+    async fn initialize_echoes_protocol_version() {
+        let resp = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            None,
+        )
+        .await
+        .expect("initialize response");
+
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(
+            resp["result"]["serverInfo"]["name"],
+            "cat-headless-webfetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn notifications_do_not_emit_responses() {
+        let resp = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            None,
+        )
+        .await;
+        assert!(resp.is_none());
+    }
+
+    #[tokio::test]
+    async fn tools_list_exposes_web_fetch_and_web_search() {
+        let resp = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            }),
+            None,
+        )
+        .await
+        .expect("tools/list response");
+
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "web_fetch");
+        assert_eq!(tools[1]["name"], "web_search");
+    }
+
+    #[tokio::test]
+    async fn tools_call_validates_required_arguments() {
+        let fetch = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "web_fetch",
+                    "arguments": {}
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("fetch error response");
+        assert_eq!(fetch["result"]["isError"], true);
+        assert_eq!(
+            fetch["result"]["content"][0]["text"],
+            "missing required argument: url"
+        );
+
+        let search = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "web_search",
+                    "arguments": { "query": "   " }
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("search error response");
+        assert_eq!(search["result"]["isError"], true);
+        assert_eq!(
+            search["result"]["content"][0]["text"],
+            "missing required argument: query"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_method_and_tool_return_rpc_errors() {
+        let method = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "does/not/exist"
+            }),
+            None,
+        )
+        .await
+        .expect("unknown method response");
+        assert_eq!(method["error"]["code"], -32601);
+        assert_eq!(
+            method["error"]["message"],
+            "Method not found: does/not/exist"
+        );
+
+        let tool = handle_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "unknown_tool",
+                    "arguments": {}
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("unknown tool response");
+        assert_eq!(tool["error"]["code"], -32602);
+        assert_eq!(tool["error"]["message"], "Unknown tool: unknown_tool");
     }
 }

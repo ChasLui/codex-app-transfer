@@ -647,6 +647,7 @@ dependencies = [
  "codex-app-transfer-proxy",
  "codex-app-transfer-registry",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

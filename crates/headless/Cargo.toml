@@ -22,3 +22,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 codex-app-transfer-http = { path = "../http" }
 codex-app-transfer-proxy = { path = "../proxy" }
 codex-app-transfer-registry = { path = "../registry" }
+
+[dev-dependencies]
+tempfile = "3"
