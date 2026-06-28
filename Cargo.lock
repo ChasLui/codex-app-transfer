@@ -643,6 +643,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "codex-app-transfer-adapters",
  "codex-app-transfer-http",
  "codex-app-transfer-proxy",
  "codex-app-transfer-registry",

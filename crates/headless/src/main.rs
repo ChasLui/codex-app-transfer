@@ -2,8 +2,9 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
+use codex_app_transfer_adapters::responses::read_tool_artifact_raw;
 use codex_app_transfer_http::{web_fetch, web_search, WebFetchBackend};
 use codex_app_transfer_proxy::{build_router, SharedResolver, StaticResolver};
 use codex_app_transfer_registry::{
@@ -38,7 +39,7 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Start MCP stdio server for web_fetch/web_search tools.
+    /// Start MCP stdio server for web_fetch/web_search/read_tool_artifact tools.
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
@@ -47,7 +48,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum McpCommand {
-    /// Run MCP stdio server for web_fetch + web_search.
+    /// Run MCP stdio server for web_fetch + web_search + read_tool_artifact.
     ServeWebfetch {
         /// Optional config.json path. Defaults to ~/.codex-app-transfer/config.json.
         #[arg(long)]
@@ -97,7 +98,16 @@ fn run_mcp_stdio(config_path: Option<PathBuf>) -> Result<()> {
         .context("failed to build tokio runtime for MCP server")?;
 
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    let stdout = std::io::stdout();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        let mut stdout = stdout;
+        for resp in rx {
+            write_json_line(&mut stdout, &resp)?;
+        }
+        Ok(())
+    });
+    let mut tasks = Vec::new();
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(v) => v,
@@ -114,15 +124,30 @@ fn run_mcp_stdio(config_path: Option<PathBuf>) -> Result<()> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(_) => {
-                write_json_line(&mut stdout, &rpc_error(Value::Null, -32700, "Parse error"))?;
+                tx.send(rpc_error(Value::Null, -32700, "Parse error"))
+                    .context("failed to queue JSON-RPC parse error response")?;
                 continue;
             }
         };
-        let resp = rt.block_on(handle_mcp_request(req, config_path.as_deref()));
-        if let Some(resp) = resp {
-            write_json_line(&mut stdout, &resp)?;
-        }
+        let tx = tx.clone();
+        let config_path = config_path.clone();
+        tasks.push(rt.spawn(async move {
+            if let Some(resp) = handle_mcp_request(req, config_path.as_deref()).await {
+                let _ = tx.send(resp);
+            }
+        }));
     }
+    drop(tx);
+    rt.block_on(async {
+        for task in tasks {
+            task.await
+                .map_err(|e| anyhow!("MCP request task failed: {e}"))?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    writer
+        .join()
+        .map_err(|_| anyhow!("MCP stdout writer thread panicked"))??;
     Ok(())
 }
 
@@ -151,7 +176,13 @@ async fn handle_mcp_request(req: Value, config_path: Option<&Path>) -> Option<Va
         "tools/list" => Some(json!({
             "jsonrpc":"2.0",
             "id": id,
-            "result": { "tools": [web_fetch_tool_def(), web_search_tool_def()] }
+            "result": {
+                "tools": [
+                    web_fetch_tool_def(),
+                    web_search_tool_def(),
+                    read_tool_artifact_tool_def()
+                ]
+            }
         })),
         "tools/call" => Some(handle_tool_call(id, req.get("params"), config_path).await),
         _ => Some(rpc_error(
@@ -220,6 +251,34 @@ async fn handle_tool_call(id: Value, params: Option<&Value>, config_path: Option
                 Err(e) => tool_error(id, &format!("web_search failed: {e}")),
             }
         }
+        "read_tool_artifact" => {
+            let artifact_id = args
+                .get("artifact_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if artifact_id.is_empty() {
+                return tool_error(id, "missing required argument: artifact_id");
+            }
+            match read_tool_artifact_raw(artifact_id) {
+                Ok(Some(raw)) => tool_ok(id, &raw),
+                Ok(None) => tool_error(
+                    id,
+                    &format!(
+                        "read_tool_artifact miss: no stored artifact found for artifact_id \
+                         \"{artifact_id}\". Continue from the excerpt you already have; do not rerun \
+                         the original tool unless the user explicitly asks for that."
+                    ),
+                ),
+                Err(e) => tool_error(
+                    id,
+                    &format!(
+                        "read_tool_artifact temporarily failed for artifact_id \"{artifact_id}\": \
+                         {e}. Retry the same artifact_id instead of rerunning the original tool."
+                    ),
+                ),
+            }
+        }
         _ => rpc_error(id, -32602, &format!("Unknown tool: {name}")),
     }
 }
@@ -250,6 +309,23 @@ fn web_search_tool_def() -> Value {
                 "page": { "type": "integer", "minimum": 1 }
             },
             "required": ["query"]
+        }
+    })
+}
+
+fn read_tool_artifact_tool_def() -> Value {
+    json!({
+        "name": "read_tool_artifact",
+        "description": "Read the full untruncated text stored for a compressed tool output artifact.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "artifact_id": {
+                    "type": "string",
+                    "description": "Artifact ID from a compressed tool output summary"
+                }
+            },
+            "required": ["artifact_id"]
         }
     })
 }
@@ -484,9 +560,10 @@ mod tests {
         .expect("tools/list response");
 
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
         assert_eq!(tools[0]["name"], "web_fetch");
         assert_eq!(tools[1]["name"], "web_search");
+        assert_eq!(tools[2]["name"], "read_tool_artifact");
     }
 
     #[tokio::test]
