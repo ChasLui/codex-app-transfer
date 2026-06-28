@@ -1,0 +1,15 @@
+{
+  "goal_id": "delete-all-ui-gui",
+  "status": "completed",
+  "iteration": 1,
+  "builder_model": "Claude:Sonnet-4.6",
+  "inspector_model": "Claude:Haiku-4.5",
+  "initial_sha": "01b54a1591cd4ec3574baca0441213a5076ea658",
+  "created_at": "2026-06-28T14:13:59Z",
+  "history": [
+    {
+      "iteration": 1,
+      "verdict": "PASS"
+    }
+  ]
+}

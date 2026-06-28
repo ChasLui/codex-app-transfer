@@ -27,11 +27,11 @@ jobs:
       - name: cargo fmt --check (workspace)
         run: cargo fmt --all -- --check
 
-      - name: cargo check --workspace (exclude codex-app-transfer)
-        run: cargo check --workspace --all-targets --exclude codex-app-transfer
+      - name: cargo check --workspace
+        run: cargo check --workspace --all-targets
 
-      - name: cargo test --workspace (exclude codex-app-transfer)
-        run: cargo test --workspace --no-fail-fast --exclude codex-app-transfer
+      - name: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Verify fixtures regenerable from Rust (xtask gen-fixtures)
         run: |

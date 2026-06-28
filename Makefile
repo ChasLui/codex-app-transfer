@@ -11,4 +11,4 @@ headless-bin:
 	@echo "✓ Built: target/release/codex-app-transfer-headless"
 
 clean:
-	rm -rf target dist release .release-signing .tmp
+	rm -rf target dist release .tmp

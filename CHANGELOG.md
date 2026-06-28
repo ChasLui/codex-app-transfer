@@ -2,6 +2,9 @@
 
 逐版本要点。
 
+> 当前仓库已切换为 **headless-only** 形态；`frontend/`、`src-tauri/` 与桌面 GUI 已移除。
+> 下方历史条目仍会提到旧桌面功能，它们仅用于保留发布记录。
+
 ## v2.4.0
 
 **新增 OpenCode Go 供应商 + 套餐额度(OpenCode Go)**:新增 OpenCode Go 预设供应商(`opencode.ai/zen/go/v1`,openai_chat,低成本开源编程模型订阅,涵盖 GLM / Kimi / DeepSeek / MiMo 系编程模型)+ 官方图标。用量面板显示 5 小时 / 每周 / 每月三档套餐剩余%:用量只在 opencode.ai 控制台(无 API),供应商编辑页「登录 OpenCode」内嵌 webview 登录抓 session cookie + workspace id 落库,daemon 带它查 `/workspace/<id>/go` 页 SSR HTML、解析三档 usagePercent。Refs OpenCode Go。/ **New OpenCode Go provider + plan quota (OpenCode Go)**: adds the OpenCode Go preset provider (`opencode.ai/zen/go/v1`, openai_chat, the low-cost open-model coding subscription covering the GLM / Kimi / DeepSeek / MiMo coding models) plus its official icon. The usage panel shows 5-hour / weekly / monthly plan remaining %: usage lives only in the opencode.ai console (no API), so the provider edit page's "Sign in to OpenCode" opens an embedded webview to capture the session cookie + workspace id, and the daemon parses the three `usagePercent` windows from the `/workspace/<id>/go` SSR HTML. Refs OpenCode Go.
