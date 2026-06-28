@@ -9,6 +9,7 @@
   <a href="README.md">简体中文</a> |
   <a href="README.en.md">English</a> |
   <a href="CHANGELOG.md">Changelog</a> |
+  <a href="release-notes/README.md">Release notes</a> |
   <a href="https://cmochance.github.io/codex-app-transfer/">Code Graph</a>
 </p>
 
@@ -21,6 +22,18 @@ Codex App Transfer is a local headless gateway for **OpenAI Codex and other Resp
 - ships a standalone wrapper CLI plus a separate MCP stdio entrypoint for `web_fetch` / `web_search`.
 
 ## Quick start
+
+### Prepare config
+
+The headless entrypoints read `~/.codex-app-transfer/config.json` by default.
+The most important fields today are:
+
+- `activeProvider`
+- `gatewayApiKey`
+- `providers[]`
+- `settings.webFetchBackend`
+
+See `crates/registry/src/schema.rs` for the canonical typed schema.
 
 ### Run the headless proxy
 
@@ -80,19 +93,47 @@ xtask/                      fixture generation
 
 ## Quality gates
 
-The project now validates only the headless Rust workspace:
+Current CI and doc validation are:
 
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace --no-fail-fast
+cargo run -p xtask --release -- gen-fixtures
+git diff --exit-code -- tests/replay/fixtures/registry/
+python3 scripts/check_acknowledgements.py
 ```
+
+Useful focused checks while iterating:
+
+```bash
+cargo test -p codex-app-transfer-headless
+cargo test -p codex-app-transfer-proxy
+cargo test -p codex-app-transfer-adapters
+```
+
+`.githooks/pre-push` mirrors only the first three commands as a fast local
+subset; fixture drift and acknowledgements-length checks remain CI gates.
+
+## Release workflow
+
+- `.github/workflows/release.yml` packages only the headless binary.
+- Current artifacts: Linux, macOS arm64, macOS x64, and Windows x64.
+- Every new tag must ship with a committed `release-notes/vX.Y.Z.md`.
+- That rule is enforced in the release workflow by
+  `scripts/check_release_notes_present.py`.
+- GitHub Releases are published as drafts first.
 
 ## Maintenance notes
 
-- Historical entries in `CHANGELOG.md` and `release-notes/` still mention the old desktop app; they are retained only as release history.
+- `CHANGELOG.md` and `release-notes/` are historical release records, not the
+  primary source of truth for how the current repo works.
+- Older entries still mention GUI/Tauri/desktop behavior because that was the
+  shipped product at the time, not because the current mainline still contains it.
 - `litellm/` remains a reference-only directory and must not be modified or removed directly.
 - `tools/superpowers/` is vendored upstream content; see its `VENDOR.md` before refreshing it.
+- `feedback-worker/` is an optional Cloudflare Worker subproject, not part of
+  the current headless binary runtime path or CI gate.
 
 ## Acknowledgements
 

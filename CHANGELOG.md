@@ -4,6 +4,8 @@
 
 > 当前仓库已切换为 **headless-only** 形态；`frontend/`、`src-tauri/` 与桌面 GUI 已移除。
 > 下方历史条目仍会提到旧桌面功能，它们仅用于保留发布记录。
+> 当前命令、CI 门禁与发版流程请以 `README.md` / `README.en.md` / `ONBOARDING.md`
+> 为准；`CHANGELOG.md` 与 `release-notes/` 不再充当现状说明书。
 
 ## v2.4.0
 

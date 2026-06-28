@@ -1,6 +1,11 @@
 # Feedback Worker
 
-Codex App Transfer 用户反馈收集 Worker —— 跑在 Cloudflare,接收应用提交的文本/截图/日志,落 R2 + 通过 Resend 发邮件通知。
+> 这是一个**可选的 Cloudflare Worker 子项目**，不是当前
+> `codex-app-transfer-headless` 二进制的运行时入口，也不在仓库 CI / headless
+> 质量门禁里。只有在你维护独立反馈收集服务，或回看历史发布链路时，才需要
+> 进入本目录。
+
+Codex App Transfer 用户反馈收集 Worker —— 跑在 Cloudflare，接收客户端提交的文本/截图/日志，落 R2 + 通过 Resend 发邮件通知。
 
 ## 架构
 
@@ -35,7 +40,11 @@ chmod +x setup-secrets.sh
 env -u CLOUDFLARE_API_TOKEN wrangler deploy
 ```
 
-部署完会输出 Worker URL,形如 `https://codex-app-transfer-feedback.<your-subdomain>.workers.dev`。当前 v2 主线的 `/api/feedback` 仍是 Rust 端暂存占位,Worker URL 接入会在后续 v2.0.x 中恢复;如果维护 v1.x 历史分支,请在对应 tag / branch 的 `backend/main.py` 中配置 `FEEDBACK_WORKER_URL`。
+部署完会输出 Worker URL，形如 `https://codex-app-transfer-feedback.<your-subdomain>.workers.dev`。
+
+当前仓库的 headless 主线**不会自动启动、发现或配置**这个 Worker；它是独立
+部署的辅助服务。如果你在维护历史分支，或要给外部客户端单独接反馈入口，
+再手动把对应 URL 配进那条链路。
 
 ## 自测(curl)
 

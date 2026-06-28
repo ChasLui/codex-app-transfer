@@ -28,10 +28,13 @@
 ### 2.2 常用命令
 
 ```bash
-# 跑质量门禁
+# 跑完整质量门禁
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace --no-fail-fast
+cargo run -p xtask --release -- gen-fixtures
+git diff --exit-code -- tests/replay/fixtures/registry/
+python3 scripts/check_acknowledgements.py
 
 # 起本地代理
 cargo run -p codex-app-transfer-headless -- serve --host 127.0.0.1 --port 18080
@@ -41,6 +44,9 @@ cargo run -p codex-app-transfer-headless -- mcp serve-webfetch
 
 # 出 release binary
 make headless-bin
+
+# 改 wrapper CLI / MCP 入口时的定向测试
+cargo test -p codex-app-transfer-headless
 ```
 
 ### 2.3 默认路径
@@ -74,13 +80,19 @@ tools/superpowers/          vendored superpowers skill/plugin 子树
 
 ### 5.1 CI
 
-`.githooks/pre-push` 与 `.github/workflows/ci.yml` 对齐，跑：
+`.github/workflows/ci.yml` 当前完整跑：
 
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace --no-fail-fast
+cargo run -p xtask --release -- gen-fixtures
+git diff --exit-code -- tests/replay/fixtures/registry/
+python3 scripts/check_acknowledgements.py
 ```
+
+`.githooks/pre-push` 是快速子集，只镜像前三步，不跑 `xtask --release` 与
+README acknowledgements 长度检查。
 
 ### 5.2 release
 
@@ -91,6 +103,12 @@ cargo test --workspace --no-fail-fast
 - macOS x64 tar.gz
 - Windows zip
 
+额外约束：
+
+- 发版前必须先提交对应 `release-notes/vX.Y.Z.md`
+- workflow 会用 `scripts/check_release_notes_present.py` 卡住缺失或空文件
+- GitHub Release 先以 draft 形式发布
+
 ### 5.3 worktree 流程
 
 继续遵守 `AGENTS.md`：
@@ -100,11 +118,26 @@ cargo test --workspace --no-fail-fast
 - 同一对话的后续任务继续沿用当前 worktree / branch / PR
 - 禁止自动 merge
 
+### 5.4 文档面
+
+当前最重要的文档面：
+
+- `README.md` / `README.en.md`
+- `ONBOARDING.md`
+- `ARCHITECTURE_PROTOCOL_GUIDE.md`
+- `release-notes/README.md`
+- `feedback-worker/README.md`
+
+如果某份文档出现 GUI / Tauri / frontend / provider 页面描述，先确认它是在
+讲**历史发布记录**还是**当前主线行为**；只有前者允许保留。
+
 ## 6. 如何判断自己没有走偏
 
 完成改动前至少自查以下问题：
 
 - 我有没有重新引入任何 UI / GUI / Tauri 依赖？
 - README / ONBOARDING 是否仍把项目描述成桌面应用？
+- 历史 release notes / changelog 是否被清楚标成历史记录，而不是当前用法文档？
 - 脚本、workflow、Makefile 是否还引用已删除的 GUI 路径？
-- `cargo fmt` / `cargo check` / `cargo test` 是否全部通过？
+- `cargo fmt` / `cargo check` / `cargo test` / `xtask gen-fixtures` /
+  acknowledgements 检查是否都通过？

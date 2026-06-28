@@ -8,6 +8,7 @@
   <a href="README.md">简体中文</a> |
   <a href="README.en.md">English</a> |
   <a href="CHANGELOG.md">Changelog</a> |
+  <a href="release-notes/README.md">Release notes</a> |
   <a href="https://cmochance.github.io/codex-app-transfer/">Code Graph</a>
 </p>
 
@@ -20,6 +21,17 @@ Codex App Transfer 是一个面向 **OpenAI Codex / Responses 兼容客户端** 
 - 提供一个独立的 wrapper CLI，以及一个可单独运行的 MCP stdio 工具入口（`web_fetch` / `web_search`）。
 
 ## 快速开始
+
+### 先准备配置
+
+headless 入口默认读取 `~/.codex-app-transfer/config.json`。当前最关键的字段是：
+
+- `activeProvider`
+- `gatewayApiKey`
+- `providers[]`
+- `settings.webFetchBackend`
+
+规范字段定义以 `crates/registry/src/schema.rs` 为准。
 
 ### 运行 headless 代理
 
@@ -79,19 +91,43 @@ xtask/                      fixture 生成
 
 ## 质量门禁
 
-本仓库当前以 headless Rust workspace 为准：
+本仓库当前的 CI / 文档校验是：
 
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace --no-fail-fast
+cargo run -p xtask --release -- gen-fixtures
+git diff --exit-code -- tests/replay/fixtures/registry/
+python3 scripts/check_acknowledgements.py
 ```
+
+常用定向验证：
+
+```bash
+cargo test -p codex-app-transfer-headless
+cargo test -p codex-app-transfer-proxy
+cargo test -p codex-app-transfer-adapters
+```
+
+`.githooks/pre-push` 只镜像前三步，作为本地快速子集；fixture 回归与
+acknowledgements 长度检查仍以 CI 为准。
+
+## 发版流程
+
+- `.github/workflows/release.yml` 现在只打包 headless 二进制。
+- 当前产物：Linux、macOS arm64、macOS x64、Windows x64。
+- 每个新 tag 都必须随仓提交 `release-notes/vX.Y.Z.md`。
+- 该约束由 `scripts/check_release_notes_present.py` 在 release workflow 中强制校验。
+- GitHub Release 先以 draft 形式发布。
 
 ## 维护说明
 
-- 历史 `CHANGELOG.md` / `release-notes/` 条目会提到旧桌面版本；这些只用于保留发布历史。
+- `CHANGELOG.md` / `release-notes/` 是历史发布记录，不再承担“当前仓库怎么用”的说明职责。
+- 历史条目仍会提到 GUI / Tauri / 桌面能力；那是当时已发布内容，不代表当前主线。
 - `litellm/` 仍是参考目录，按仓库规则不可直接修改或删除。
 - `tools/superpowers/` 为 vendored 上游内容，更新时请看其 `VENDOR.md`。
+- `feedback-worker/` 是可选 Cloudflare Worker 子项目，不属于当前 headless 二进制运行路径或 CI 门禁。
 
 ## 致谢
 
