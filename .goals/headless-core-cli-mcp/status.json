@@ -1,0 +1,15 @@
+{
+  "goal_id": "headless-core-cli-mcp",
+  "status": "inspecting",
+  "iteration": 1,
+  "builder_model": "Claude:Sonnet-4.6",
+  "inspector_model": "Claude:Haiku-4.5",
+  "initial_sha": "31e6e5d605b26eda2952af95ca2ffe314ae9c780",
+  "created_at": "2026-06-28T09:44:50Z",
+  "history": [
+    {
+      "iteration": 1,
+      "verdict": "PASS"
+    }
+  ]
+}

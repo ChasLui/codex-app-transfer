@@ -30,6 +30,12 @@ Codex App Transfer 是一个面向 **OpenAI Codex APP** 的轻量桌面配置 + 
 
 当前版本 **v2.4.0**(详见 [Changelog](CHANGELOG.md) 与 [Releases](https://github.com/Cmochance/codex-app-transfer/releases))。
 
+## Headless 核心入口
+
+- Wrapper CLI: `cargo run -p codex-app-transfer-headless -- serve --host 127.0.0.1 --port 18080`
+- MCP stdio 工具(`web_fetch` / `web_search`): `cargo run -p codex-app-transfer-headless -- mcp serve-webfetch`
+- 以上 headless 路径不依赖桌面窗口启动。
+
 ## 界面预览
 
 > 展示截图较多,统一收进下方折叠分组(默认折叠,点开查看;GitHub Markdown 不支持标签页,故用可折叠分组实现「整体展示区」)。

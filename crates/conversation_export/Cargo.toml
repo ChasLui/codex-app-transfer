@@ -23,7 +23,7 @@ trash = "5"
 tracing = "0.1"
 # [CAT-255] 读/写 Codex `~/.codex/state_<N>.sqlite`(threads 表)做隔离会话导入/恢复。
 # bundled = 静态编译 SQLite,无需系统 libsqlite3(与 crates/adapters 同款)。
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

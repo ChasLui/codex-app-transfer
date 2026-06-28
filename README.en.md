@@ -30,6 +30,12 @@ After starting forwarding, Codex App talks to this tool at `127.0.0.1:18080`. Cl
 
 Current version **v2.4.0** (see [Changelog](CHANGELOG.md) and [Releases](https://github.com/Cmochance/codex-app-transfer/releases)).
 
+## Headless Core Entrypoints
+
+- Wrapper CLI: `cargo run -p codex-app-transfer-headless -- serve --host 127.0.0.1 --port 18080`
+- MCP stdio tools (`web_fetch` / `web_search`): `cargo run -p codex-app-transfer-headless -- mcp serve-webfetch`
+- This headless path does not require launching desktop UI/GUI modules.
+
 ## Preview
 
 > Lots of screenshots — all collapsed into the groups below (click to expand; GitHub Markdown has no tabs, so collapsible groups stand in for a unified showcase).
