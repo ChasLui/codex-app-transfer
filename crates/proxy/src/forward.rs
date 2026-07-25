@@ -420,14 +420,53 @@ fn is_zcode_owned_header(name: &str) -> bool {
     )
 }
 
+/// WorkBuddy(腾讯 CodeBuddy)模型网关请求是否要注入完整 coding 模式 wire 指纹
+/// (`X-Agent-Intent: coding` + `X-IDE-*` + `User-Agent: OpenAI/JS <ver>` +
+/// `X-Stainless-*` + 每请求 `X-Conversation-*`)伪装成官方桌面端,避免服务端风控
+/// 把 Codex 代理流量判定为非官方客户端。命中条件:base_url 指向 WorkBuddy 网关
+/// (`copilot.tencent.com`),无论 `workbuddy`(Bearer 粘 token)还是 `workbuddy-login`
+/// (账号登录,也是 Bearer access token)路径。判定收口到本函数,既做 Bearer 注入
+/// guard,又做入站同名指纹头去重(对齐 [`injects_zcode_source_headers`] 的对称处理)。
+fn injects_workbuddy_source_headers(auth_scheme: &AuthScheme, base_url: &str) -> bool {
+    // 账号登录路(WorkbuddyOauth)无条件伪装;API-key 路(Bearer)按网关 host 命中。
+    matches!(auth_scheme, AuthScheme::WorkbuddyOauth)
+        || (matches!(auth_scheme, AuthScheme::Bearer)
+            && base_url.contains(codex_app_transfer_gemini_oauth::workbuddy::WORKBUDDY_HOST))
+}
+
 pub async fn forward_handler(
     State(state): State<ProxyState>,
     req: Request,
 ) -> Result<Response, ForwardError> {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
 
     // 1. 收齐入站 body
     let mut body_bytes: Bytes = axum::body::to_bytes(body, usize::MAX).await?;
+
+    // 1b. [入站解压] Codex 对大请求体用 `content-encoding: zstd`(偶尔 gzip)压缩。body 已完整
+    // buffer,后续 resolver 要 parse model 做映射、adapter 要读 body、透传要发上游 —— 压缩字节
+    // 会让 ① resolver 解析不出 model(模型映射静默失效)② 不支持该 encoding 的上游(grok
+    // cli-chat-proxy 只认不压缩)把压缩字节当非 JSON 拒(400)。故这里按 content-encoding 解压
+    // 成明文 JSON,并从 `parts.headers` 剥掉 content-encoding(body 已 buffer,reqwest 出站
+    // 重算 content-length;剥了头上游才不会再对明文 body 尝试解压)。解压失败 / 未知编码
+    // (identity/br 等)→ 保留原 body + 原头,退化为原透传行为(零回归)。
+    if let Some(encoding) = parts
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        if let Some(decoded) = decode_request_body(&encoding, &body_bytes) {
+            tracing::debug!(
+                encoding = %encoding,
+                from = body_bytes.len(),
+                to = decoded.len(),
+                "入站请求体已解压(明文转发,剥 content-encoding)"
+            );
+            body_bytes = decoded;
+            parts.headers.remove(http::header::CONTENT_ENCODING);
+        }
+    }
     // [MOC-89 forward-trace] 默认关:仅 CAS_DIAG_TRACE=1 时才克隆一份 Codex 原始请求体
     // (rewrite/strip 前),供全过程 trace。关时不 clone、零额外开销。
     let trace_inbound_raw: Option<Bytes> = forward_trace_enabled().then(|| body_bytes.clone());
@@ -449,6 +488,20 @@ pub async fn forward_handler(
     // 复用 state.http(reqwest 默认读系统代理设置 /`scutil --proxy`,跟随系统、非写死端口;
     // chatgpt.com 必须经代理才可达,故绝不能 no_proxy)。
     if is_chatgpt_backend_path(&client_path) {
+        // [MOC-323] Chat(经典 ChatGPT 对话)接入自定义模型:只拦 `…/f/conversation`(转
+        // /responses 内部重派 provider,回 ChatGPT 整条-message SSE),其余(prepare/account/
+        // 会话列表/plugins)交回下面 passthrough 走真 chatgpt.com。gate 默认开,见模块注释。
+        if let Some(resp) = crate::chat_conversation::try_handle(
+            &state,
+            &parts.method,
+            &parts.headers,
+            &client_path,
+            &body_bytes,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
         // [MOC-257] 模拟(伪造)账号模式:活动 auth.json 是合成伪造账号 → **截断**这些
         // 账号/插件请求、逐条下发伪造 200,而非透传真 chatgpt.com(伪造 token 会被上游 401)。
         // 关 / 真实账号 relay 时走原透传。
@@ -791,6 +844,20 @@ pub async fn forward_handler(
             Box::pin(single)
         };
         (st, hs, stream)
+    };
+
+    // QoderCosy:上游 SSE 每帧是 `{headers, body, statusCodeValue, statusCode}` 信封,body 是
+    // stringified OpenAI chat.completion.chunk(实测,非加密)。先 unwrap 成标准 OpenAI SSE,
+    // 再交 openai_chat adapter 做 chat→responses 转换。
+    // **只在成功响应上套 unwrap**:HTTP 非 2xx(403/5xx)时 body 是普通 JSON 错误(无 `data:` SSE
+    // 前缀),已被上面错误分支 buffer 成单块 + `log_upstream_error_diag` 落日志;若也走 unwrap,
+    // 会因无 `data:` 行匹配而把整个错误 body 丢弃、替换成 [DONE](破坏性 fallback)。原样透传给既有错误链。
+    let upstream_stream = if matches!(resolved.auth_scheme, crate::resolver::AuthScheme::QoderCosy)
+        && status.is_success()
+    {
+        unwrap_qoder_cosy_stream(upstream_stream)
+    } else {
+        upstream_stream
     };
 
     let response_plan = adapter.transform_response_stream(
@@ -1760,12 +1827,21 @@ async fn build_and_send_upstream(
     adapter_headers: &HeaderMap,
     upstream_url: &str,
 ) -> Result<(reqwest::Response, HeaderMap), ForwardError> {
+    // QoderWork Cosy 通道:整份出站请求(url + Cosy 签名头 + AES-GCM 加密 body)由 WASM
+    // 产出,不走下面通用的 build_upstream_url / inject_auth / 指纹头注入路径。
+    if matches!(resolved.auth_scheme, crate::resolver::AuthScheme::QoderCosy) {
+        return send_qoder_cosy(state, plan_body, resolved).await;
+    }
     // GoogleOauthCloudCode / GoogleOauthAntigravity authScheme:provider.api_key
     // 是空,真实 token 在 ~/.codex-app-transfer/{gemini,antigravity}-oauth.json。
     // 这里 await load + auto refresh 拿当前可用 access_token,后面 inject_auth 用
     // 它注 Bearer。两个 provider 共用 cloudcode-pa 上游但 token 文件 + refresh
     // 用不同 client_id/secret(antigravity 走 ensure_valid_antigravity_token,
     // gemini-cli 走 ensure_valid_access_token)。
+    // WorkBuddy 多账号池:WorkbuddyOauth 路选中的服务账号 (uid, device_id) —— 注入 X-Device-Id
+    // 用账号专属指纹(防风控关联)。uid 暂存供未来反应式失败转移按账号标记;其它路保持 None
+    // (用全局 device-id)。
+    let mut workbuddy_account: Option<(String, String)> = None;
     let oauth_bearer: Option<String> = match resolved.auth_scheme {
         crate::resolver::AuthScheme::GoogleOauthCloudCode => {
             let store =
@@ -1832,6 +1908,27 @@ async fn build_and_send_upstream(
                 })?;
             Some(cred.org_api_key)
         }
+        crate::resolver::AuthScheme::WorkbuddyOauth => {
+            // WorkBuddy 多账号池:按 provider id 选当前服务账号(sticky + 额度守护跳过低额账号),
+            // 续期其 token,并带出该账号专属 device_id;池空 = 未登录 → needs_login。
+            let acct = codex_app_transfer_gemini_oauth::workbuddy::select_serving_account(
+                &state.http,
+                &resolved.provider.id,
+            )
+            .await
+            .map_err(classify_workbuddy_service_error)?;
+            workbuddy_account = Some((acct.uid, acct.device_id));
+            Some(acct.token)
+        }
+        crate::resolver::AuthScheme::GrokBuildOauth => {
+            // grok build:access token 在 ~/.codex-app-transfer/grok-build-oauth.json,
+            // 单账号 load + 临期自动 refresh(accounts.x.ai/oauth2/token);文件不存在 = 未登录
+            // → needs_login。返回的 token 由下方 inject_auth 注 `Authorization: Bearer`。
+            let token = codex_app_transfer_gemini_oauth::ensure_valid_grok_build_token(&state.http)
+                .await
+                .map_err(classify_grok_build_service_error)?;
+            Some(token.access_token)
+        }
         _ => None,
     };
 
@@ -1847,6 +1944,15 @@ async fn build_and_send_upstream(
     // ZCode 头、谁就 strip 入站 x-platform"两处一致,不再出现单条路径漏 strip 的不对称。
     let injects_zcode_headers =
         injects_zcode_source_headers(&resolved.auth_scheme, &resolved.provider.base_url);
+    // WorkBuddy(腾讯 CodeBuddy)coding 模式 wire 指纹伪装 —— 命中网关 host 时,下方
+    // 注入完整 coding 指纹(X-Agent-Intent: coding + X-IDE-* + OpenAI SDK UA/X-Stainless-*
+    // + 每请求 X-Conversation-*),并 strip 入站 Codex 同名头防 append 双值。
+    let injects_workbuddy_headers =
+        injects_workbuddy_source_headers(&resolved.auth_scheme, &resolved.provider.base_url);
+    // grok build(cli-chat-proxy.grok.com/v1/responses):注入 grok-shell 客户端指纹头
+    // (UA / x-xai-token-auth / x-grok-client-* / x-grok-model-override / 会话·请求标识)。
+    // base 由 resolver 钉死官方 host,判定只看 auth_scheme。
+    let injects_grok_build_headers = matches!(resolved.auth_scheme, AuthScheme::GrokBuildOauth);
     for (name, value) in inbound_headers.iter() {
         if is_hop_header(name.as_str()) || is_strip_on_forward(name.as_str()) {
             continue;
@@ -1863,6 +1969,23 @@ async fn build_and_send_upstream(
         // 为非 ZCode 客户端。strip 入站同名让注入分支独占,ZaiOauth 与 Bearer-coding
         // 两条路径一致处理(`User-Agent` 已由 is_strip_on_forward 全局 strip)。
         if injects_zcode_headers && is_zcode_owned_header(name.as_str()) {
+            continue;
+        }
+        // WorkBuddy coding 指纹头(X-Agent-Intent / X-IDE-* / X-Stainless-* /
+        // X-Conversation-* / X-Model-ID / X-User-Id / X-Device-Id)由下方独占注入;
+        // strip 入站同名防 reqwest header() append 双值(User-Agent 已全局 strip)。
+        if injects_workbuddy_headers
+            && codex_app_transfer_gemini_oauth::workbuddy::is_workbuddy_owned_header(name.as_str())
+        {
+            continue;
+        }
+        // grok build 指纹头(user-agent / x-xai-* / x-grok-*)由下方独占注入;strip 入站
+        // 同名防 reqwest header() append 双值(Codex 一般不发这些头,防御性,含 UA 一致处理)。
+        if injects_grok_build_headers
+            && codex_app_transfer_gemini_oauth::grok_build::is_grok_build_owned_header(
+                name.as_str(),
+            )
+        {
             continue;
         }
         // dup-header 防御(review-feedback A4):GrokCookie scheme 下,grok.com
@@ -1989,10 +2112,286 @@ async fn build_and_send_upstream(
         }
         _ => {}
     }
+    // WorkBuddy coding 模式 wire 指纹注入 —— 命中网关 host 的 Bearer 请求(`workbuddy`
+    // 粘 token / `workbuddy-login` 账号登录,两条路出站都是 Bearer access token)。
+    // 独占注入完整 coding 指纹:固定身份头 + `X-Model-ID`(本次上游模型)+ `X-User-Id`
+    // (解自 access token JWT 的 `sub`)+ `X-Device-Id`(持久化稳定 UUID)+ 每请求
+    // `X-Conversation-*`。入站 Codex 同名头已在上方按 `injects_workbuddy_headers` strip,
+    // 这里独占注入(对齐 ZCode/Grok 的"代码层独占注入指纹"模式)。
+    if injects_workbuddy_headers {
+        // X-Model-ID 优先用 rewrite 后的真实模型;若没 rewrite(user 直接 -m 真实模型名,
+        // resolved.rewritten_model=None)从请求体 model 字段取,避免发空 X-Model-ID 被上游
+        // 错误归类 / 拒(codex review P2)。
+        let body_model = serde_json::from_slice::<serde_json::Value>(&plan_body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
+        let model_id = resolved
+            .rewritten_model
+            .as_deref()
+            .or(body_model.as_deref())
+            .unwrap_or_default();
+        for (name, value) in
+            codex_app_transfer_gemini_oauth::workbuddy::workbuddy_source_headers(model_id)
+        {
+            up = up.header(name, value);
+        }
+        // X-User-Id 解自本次实际用的 access token 的 JWT sub:账号登录路 token 在
+        // oauth_bearer,API-key 路在 resolved.api_key。
+        let effective_token = oauth_bearer.as_deref().unwrap_or(resolved.api_key.as_str());
+        if let Some(uid) =
+            codex_app_transfer_gemini_oauth::workbuddy::user_id_from_jwt(effective_token)
+        {
+            up = up.header("X-User-Id", uid);
+        }
+        // 多账号:WorkbuddyOauth 路用选中账号的专属 device_id(每账号独立设备指纹,防多账号
+        // 同设备被网关风控关联);API-key 路无池 → 全局 device-id(沿用单设备语义)。
+        let device_id = workbuddy_account
+            .as_ref()
+            .map(|(_, dev)| dev.clone())
+            .unwrap_or_else(codex_app_transfer_gemini_oauth::workbuddy::workbuddy_device_id);
+        up = up.header("X-Device-Id", device_id);
+    }
+    // grok build 客户端指纹注入 —— cli-chat-proxy.grok.com/v1/responses 的 grok-shell 身份头。
+    // x-grok-model-override 用 rewrite 后的真实上游模型;user 直接 -m 真实 grok 模型名
+    // (rewritten_model=None)时从请求体 model 取,避免发空 override(与 workbuddy X-Model-ID
+    // 同处置)。Authorization: Bearer 已由 inject_auth 注,入站同名头已在上方 strip。
+    if injects_grok_build_headers {
+        let body_model = serde_json::from_slice::<serde_json::Value>(&plan_body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
+        let model_id = resolved
+            .rewritten_model
+            .as_deref()
+            .or(body_model.as_deref())
+            .unwrap_or_default();
+        for (name, value) in codex_app_transfer_gemini_oauth::grok_build::client_headers(model_id) {
+            up = up.header(name, value);
+        }
+    }
     let req = up.build()?;
     let outbound_headers_snapshot = req.headers().clone();
     let resp = state.http.execute(req).await?;
     Ok((resp, outbound_headers_snapshot))
+}
+
+/// QoderWork Cosy 出站:选服务账号(池 + 续期)→ 拉 userinfo → 客户端 chat 请求转私有
+/// `remoteChatAsk` 明文 → WASM `qoder_auth` 签名+加密 → 用产出的 url/headers/body 发到
+/// `gateway.qoder.com.cn`。`plan_body` 是 chat completions(qoder provider 走
+/// openai_chat/responses adapter 已转成 chat)。响应(加密 SSE)由 caller 侧解密。
+async fn send_qoder_cosy(
+    state: &ProxyState,
+    plan_body: &Bytes,
+    resolved: &ResolvedProvider,
+) -> Result<(reqwest::Response, HeaderMap), ForwardError> {
+    use codex_app_transfer_gemini_oauth::qoder;
+    use codex_app_transfer_qoder_auth::{build_remote_chat_ask, QoderAuth, RemoteChatAskParams};
+
+    // 1. 选当前服务账号(多账号池 sticky + 续期 + 失败转移);池空 → needs_login。
+    let acct = qoder::pool::select_serving_account(&state.http, &resolved.provider.id)
+        .await
+        .map_err(|e| ForwardError::OauthUnavailable {
+            needs_login: matches!(e, qoder::pool::PoolError::NotLoggedIn),
+            reason: e.to_string(),
+        })?;
+
+    // 2. 用户信息(uid / org)—— 账号静态属性(uid 固定、org 静态),登录时已缓存进凭证,签名
+    //    直接复用,**免每请求打账号级 /userinfo**(对齐 QoderWork 原 app 的 user_info 缓存;否则
+    //    /userinfo 被推理热路径依赖,它限流则 token 有效也全崩)。老凭证未缓存 org → 兜底拉一次。
+    let (uid, organization_id, organization_tags) = {
+        let cached = qoder::pool::load_account(&resolved.provider.id, &acct.uid)
+            .map_err(|e| ForwardError::OauthUnavailable {
+                reason: format!("qoder 凭证加载: {e}"),
+                needs_login: false,
+            })?
+            .and_then(|c| c.cached_user_info());
+        match cached {
+            Some(t) => t,
+            None => {
+                // 老凭证(登录时未缓存 org / 缺 uid)→ 兜底拉一次;下次登录/refresh 会补齐落盘。
+                let info = qoder::fetch_user_info(&state.http, &acct.serving_token)
+                    .await
+                    .map_err(|e| ForwardError::OauthUnavailable {
+                        reason: format!("qoder userinfo: {e}"),
+                        needs_login: false,
+                    })?;
+                (info.uid, info.organization_id, info.organization_tags)
+            }
+        }
+    };
+
+    // 3. 客户端 chat 请求 → 私有 remoteChatAsk 明文 body。
+    let chat: serde_json::Value = serde_json::from_slice(plan_body)
+        .map_err(|e| ForwardError::BadRequest(format!("qoder: 请求体非 JSON chat: {e}")))?;
+    let model_key = chat
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("auto")
+        .to_string();
+    let session_id = qoder::uuid_v4();
+    let request_id = qoder::uuid_v4();
+    let remote_body = build_remote_chat_ask(&RemoteChatAskParams {
+        openai_body: &chat,
+        model_key: &model_key,
+        model_source: "system",
+        session_id: &session_id,
+        request_id: &request_id,
+        request_set_id: &request_id,
+    });
+
+    // 4. WASM 签名 + 加密(machine_id=账号指纹;device token=serving_token)。
+    let user_info = serde_json::json!({
+        "uid": uid,
+        "encrypt_user_info": "",
+        "key": "",
+        "organization_id": organization_id,
+        "organization_tags": organization_tags,
+        "data_policy_agreed": true,
+        "security_oauth_token": acct.serving_token,
+    })
+    .to_string();
+    let client_meta = serde_json::json!({
+        "client_type": "6",
+        "business_product": "qoder_work",
+        "business_type": "agent",
+        "scene": "assistant",
+    })
+    .to_string();
+    // WASM 签名是同步的,且 `QoderAuth` 内含 wasmi Store(非 Send)。放独立块内让它在
+    // 后面 `.await` 之前就 drop,只让 url/headers/body(都 Send)逃逸,保证 handler future Send。
+    let (url, headers, body) = {
+        let qa = QoderAuth::new()
+            .map_err(|e| ForwardError::Header(format!("qoder WASM 初始化: {e}")))?;
+        let prepared = qa
+            .prepare_signed_request(
+                &acct.fingerprint,
+                "1.0.34",
+                &user_info,
+                &client_meta,
+                &user_info,
+                "https://gateway.qoder.com.cn",
+                &remote_body.to_string(),
+                &model_key,
+                "system",
+            )
+            .map_err(|e| ForwardError::Header(format!("qoder 签名: {e}")))?;
+        (prepared.url, prepared.headers, prepared.body)
+    };
+
+    // 5. 用 WASM 产出的 url/headers/加密 body 发送。
+    let mut up = state.http.post(&url);
+    for (name, value) in &headers {
+        up = up.header(name, value);
+    }
+    let req = up.body(body).build()?;
+    let outbound_headers_snapshot = req.headers().clone();
+    let resp = state.http.execute(req).await?;
+    Ok((resp, outbound_headers_snapshot))
+}
+
+/// QoderCosy 响应流 unwrap:上游每 SSE 帧是 `{headers, body, statusCodeValue, statusCode}`
+/// 信封(MOC-297 实测,**非加密**),`body` 是 stringified OpenAI `chat.completion.chunk`。
+/// 逐帧提 `body` 重发成标准 OpenAI SSE(`data: <body>`),流尾补 `data: [DONE]`,再交下游
+/// openai_chat adapter 做 chat→responses 转换。
+/// 日志用截断(按 char 边界,防多字节 panic);信封 body 是业务错误对象非凭证,截断只防日志膨胀。
+fn qoder_clip(s: &str) -> String {
+    let t = s.trim();
+    let mut out: String = t.chars().take(200).collect();
+    if t.chars().count() > 200 {
+        out.push('…');
+    }
+    out
+}
+
+fn unwrap_qoder_cosy_stream(
+    inner: codex_app_transfer_adapters::ByteStream,
+) -> codex_app_transfer_adapters::ByteStream {
+    use futures_util::StreamExt;
+    // state = (inner, buf, ended, saw_done);saw_done 收敛「上游 in-band [DONE] + 收尾补发」双 [DONE]。
+    let s = futures_util::stream::unfold(
+        (inner, Vec::<u8>::new(), false, false),
+        |(mut inner, mut buf, ended, mut saw_done)| async move {
+            loop {
+                // 提 buf 里所有完整行(\n 结尾),unwrap 后拼进 out。
+                let mut out: Vec<u8> = Vec::new();
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let s = String::from_utf8_lossy(&line);
+                    let Some(payload) = s.trim().strip_prefix("data:") else {
+                        continue;
+                    };
+                    let p = payload.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    if p == "[DONE]" {
+                        if !saw_done {
+                            out.extend_from_slice(b"data: [DONE]\n\n");
+                            saw_done = true;
+                        }
+                        continue;
+                    }
+                    let env = match serde_json::from_str::<serde_json::Value>(p) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // 协议漂移 / 截断帧:静默吞会让「上游改了信封结构」表现为无声空回答,
+                            // 留 warn 供排查(项目红线:禁静默失败)。
+                            tracing::warn!(error = %e, payload = %qoder_clip(p), "qoder 信封非法 JSON,跳过该帧");
+                            continue;
+                        }
+                    };
+                    // 错误信封(HTTP-200 外壳内 statusCodeValue != 200,如 Signature invalid 403):
+                    // 必须让错误可见,不能被下面无条件的收尾 [DONE] 伪装成「正常空回答」。以流错误收场,
+                    // 下游 adapter/客户端看到失败而非空的成功流;服务端 warn 留痕。
+                    if let Some(code) = env.get("statusCodeValue").and_then(|v| v.as_i64()) {
+                        if code != 200 {
+                            let detail = env.get("body").map(|b| b.to_string()).unwrap_or_default();
+                            tracing::warn!(status = code, body = %qoder_clip(&detail), "qoder 上游信封错误状态,以流错误收场");
+                            let msg = format!(
+                                "qoder upstream error (status {code}): {}",
+                                qoder_clip(&detail)
+                            );
+                            return Some((
+                                Err(std::io::Error::other(msg)),
+                                (inner, Vec::new(), true, true),
+                            ));
+                        }
+                    }
+                    match env.get("body").and_then(|b| b.as_str()) {
+                        Some(body) => {
+                            out.extend_from_slice(b"data: ");
+                            out.extend_from_slice(body.as_bytes());
+                            out.extend_from_slice(b"\n\n");
+                        }
+                        None => {
+                            tracing::warn!(payload = %qoder_clip(p), "qoder 信封缺 body 字段(或非字符串),跳过该帧");
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return Some((Ok(Bytes::from(out)), (inner, buf, ended, saw_done)));
+                }
+                if ended {
+                    return None;
+                }
+                match inner.next().await {
+                    Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                    Some(Err(e)) => return Some((Err(e), (inner, buf, true, saw_done))),
+                    None => {
+                        if saw_done {
+                            // 上游已发过 in-band [DONE],不重复补发。
+                            return None;
+                        }
+                        // 上游结束:补 [DONE] 收尾(下游 openai adapter 需要)。
+                        return Some((
+                            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                            (inner, Vec::new(), true, true),
+                        ));
+                    }
+                }
+            }
+        },
+    );
+    Box::pin(s)
 }
 
 /// [#304] 本地记录 `session_id → 真实上游模型` 到 `~/.codex-app-transfer/session-models.jsonl`。
@@ -2175,6 +2574,34 @@ fn body_model(body: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// 按 HTTP `content-encoding` 把入站请求体解压成明文。支持 `zstd`(Codex 大请求默认)+
+/// `gzip` + `deflate`(zlib)。未知编码(`identity` / `br` 等)或解压失败 → 返 `None`,
+/// caller 保留原 body + 原 content-encoding 头透传(零回归)。仅解压、不重压;body 已完整
+/// buffer,故用同步 decode(非流式)。
+fn decode_request_body(encoding: &str, body: &Bytes) -> Option<Bytes> {
+    use std::io::Read;
+    match encoding {
+        "zstd" => zstd::stream::decode_all(std::io::Cursor::new(body.as_ref()))
+            .ok()
+            .map(Bytes::from),
+        "gzip" | "x-gzip" => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(std::io::Cursor::new(body.as_ref()))
+                .read_to_end(&mut out)
+                .ok()?;
+            Some(Bytes::from(out))
+        }
+        "deflate" => {
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(std::io::Cursor::new(body.as_ref()))
+                .read_to_end(&mut out)
+                .ok()?;
+            Some(Bytes::from(out))
+        }
+        _ => None,
+    }
+}
+
 /// 把 [`codex_app_transfer_gemini_oauth::ServiceError`] 分类成 [`ForwardError::
 /// OauthUnavailable`] 的 `needs_login` flag。逻辑提出独立 fn 方便单测覆盖每条
 /// case 的 routing(2026-05-11 review 反馈)。
@@ -2211,6 +2638,41 @@ fn classify_oauth_service_error(e: codex_app_transfer_gemini_oauth::ServiceError
     }
 }
 
+/// WorkBuddy 账号登录 service 错 → ForwardError。needs_login 判定:未登录 / refresh
+/// 被上游业务码拒 / 凭证文件损坏 → 需重登;HTTP / IO / 超时 / 取消 / 解析 → 瞬时。
+fn classify_workbuddy_service_error(
+    e: codex_app_transfer_gemini_oauth::workbuddy::WorkbuddyError,
+) -> ForwardError {
+    use codex_app_transfer_gemini_oauth::workbuddy::{WorkbuddyError as WErr, WorkbuddyTokenError};
+    let needs_login = matches!(
+        &e,
+        WErr::NotLoggedIn | WErr::Business { .. } | WErr::Token(WorkbuddyTokenError::Serde(_))
+    );
+    ForwardError::OauthUnavailable {
+        reason: e.to_string(),
+        needs_login,
+    }
+}
+
+/// grok build 账号登录 service 错 → ForwardError。needs_login:未登录 / OAuth 业务拒
+/// (invalid_grant 等 refresh_token 失效)/ 凭证文件损坏 → 需重登;HTTP / 5xx / 超时 /
+/// 解析 = 瞬时(ensure_valid 内部已把瞬时刷新错吞掉沿用旧凭证,故到此的多是终态)。
+fn classify_grok_build_service_error(
+    e: codex_app_transfer_gemini_oauth::grok_build::GrokBuildError,
+) -> ForwardError {
+    use codex_app_transfer_gemini_oauth::grok_build::{
+        GrokBuildError as GErr, GrokBuildTokenError,
+    };
+    let needs_login = matches!(
+        &e,
+        GErr::NotLoggedIn | GErr::OAuth { .. } | GErr::Token(GrokBuildTokenError::Serde(_))
+    );
+    ForwardError::OauthUnavailable {
+        reason: e.to_string(),
+        needs_login,
+    }
+}
+
 fn inject_auth(
     mut req: reqwest::RequestBuilder,
     resolved: &ResolvedProvider,
@@ -2228,7 +2690,9 @@ fn inject_auth(
         }
         AuthScheme::GoogleOauthCloudCode
         | AuthScheme::GoogleOauthAntigravity
-        | AuthScheme::ZaiOauth(_) => {
+        | AuthScheme::ZaiOauth(_)
+        | AuthScheme::WorkbuddyOauth
+        | AuthScheme::GrokBuildOauth => {
             // 调用方在 build_and_send_upstream 入口处已 await 过 OAuth token,
             // 这里单纯 Bearer 注入。Google 两个 scheme 共用 cloudcode-pa,zai 用换出的
             // 组织 key(ZCode model 调用对 plan provider 也是 `Authorization: Bearer`)→
@@ -2256,6 +2720,11 @@ fn inject_auth(
             // 在 build_and_send_upstream 的 `match resolved.auth_scheme` 分支统一注入
             // (走 `codex_app_transfer_adapters::grok_web::auth::apply_grok_headers`),
             // 这里**不写** Authorization Bearer(grok.com 没这 header)。
+        }
+        AuthScheme::QoderCosy => {
+            // QoderWork Cosy 通道:鉴权是 WASM 生成的签名头(`Authorization: Bearer COSY.<sig>`
+            // + 一整套 `Cosy-*`),连同加密 body 在 build_and_send_upstream 的 QoderCosy 分支
+            // **整体覆盖**出站请求产出,这里不写普通 Bearer。
         }
         AuthScheme::None => {}
     }
@@ -2535,6 +3004,98 @@ mod tests {
         assert!(
             message.starts_with("Previous response with id"),
             "措辞对齐 OpenAI 服务端,实际 {message}"
+        );
+    }
+
+    // ── unwrap_qoder_cosy_stream:信封 SSE → 标准 OpenAI SSE ────────────────
+    // 把字节块 vec 包成 ByteStream 过 unwrap,收集全部输出(遇流错误返 Err)。
+    async fn drive_qoder_unwrap(
+        chunks: Vec<Result<Bytes, std::io::Error>>,
+    ) -> Result<String, std::io::Error> {
+        let inner: codex_app_transfer_adapters::ByteStream =
+            Box::pin(futures_util::stream::iter(chunks));
+        let mut s = unwrap_qoder_cosy_stream(inner);
+        let mut out = String::new();
+        while let Some(item) = s.next().await {
+            out.push_str(&String::from_utf8_lossy(&item?));
+        }
+        Ok(out)
+    }
+    // body_json = stringified OpenAI chunk(信封 body 字段),serde 负责转义。
+    fn qoder_env(body_json: &str, status: i64) -> Bytes {
+        let env = serde_json::json!({
+            "headers": {},
+            "body": body_json,
+            "statusCodeValue": status,
+            "statusCode": if status == 200 { "OK" } else { "ERROR" },
+        });
+        Bytes::from(format!("data: {env}\n"))
+    }
+
+    #[tokio::test]
+    async fn qoder_unwrap_extracts_body_and_appends_done() {
+        let chunk = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
+        let out = drive_qoder_unwrap(vec![Ok(qoder_env(chunk, 200))])
+            .await
+            .expect("正常信封不应报错");
+        assert!(
+            out.contains(&format!("data: {chunk}")),
+            "应提出 body: {out}"
+        );
+        assert!(
+            out.trim_end().ends_with("data: [DONE]"),
+            "应补收尾 [DONE]: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qoder_unwrap_error_envelope_surfaces_error_not_silent_done() {
+        // statusCodeValue != 200(如 Signature invalid 403):必须以流错误收场,
+        // 不能被 [DONE] 伪装成正常空回答(项目红线:禁静默失败)。
+        let res = drive_qoder_unwrap(vec![Ok(qoder_env("Signature invalid", 403))]).await;
+        assert!(res.is_err(), "错误信封必须以 Err 收场,实际 Ok({res:?})");
+    }
+
+    #[tokio::test]
+    async fn qoder_unwrap_invalid_json_line_skipped_no_panic() {
+        // 非法 JSON 帧跳过(warn),不 panic,收尾 [DONE] 仍发,流不卡死。
+        let out = drive_qoder_unwrap(vec![Ok(Bytes::from_static(b"data: not-json\n"))])
+            .await
+            .expect("非法帧应跳过而非报错");
+        assert_eq!(out, "data: [DONE]\n\n", "只应剩收尾 [DONE]: {out}");
+    }
+
+    #[tokio::test]
+    async fn qoder_unwrap_empty_stream_yields_only_done() {
+        let out = drive_qoder_unwrap(vec![]).await.expect("空流不应报错");
+        assert_eq!(out, "data: [DONE]\n\n");
+    }
+
+    #[tokio::test]
+    async fn qoder_unwrap_inband_done_not_duplicated() {
+        // 上游自带 [DONE] + 收尾补发 → 收敛成一个,不双发。
+        let out = drive_qoder_unwrap(vec![Ok(Bytes::from_static(b"data: [DONE]\n"))])
+            .await
+            .expect("in-band [DONE] 不应报错");
+        assert_eq!(out.matches("[DONE]").count(), 1, "应恰好一个 [DONE]: {out}");
+    }
+
+    #[tokio::test]
+    async fn qoder_unwrap_reassembles_frame_split_across_chunks() {
+        // 一个信封被切成两个上游 chunk(JSON 中间断开)→ buf 累积后仍只产一帧 body。
+        let full = qoder_env(r#"{"choices":[{"delta":{"content":"ok"}}]}"#, 200);
+        let bytes = full.to_vec();
+        let mid = bytes.len() / 2;
+        let out = drive_qoder_unwrap(vec![
+            Ok(Bytes::copy_from_slice(&bytes[..mid])),
+            Ok(Bytes::copy_from_slice(&bytes[mid..])),
+        ])
+        .await
+        .expect("跨块分帧不应报错");
+        assert_eq!(
+            out.matches("\"content\":\"ok\"").count(),
+            1,
+            "跨块应重组成恰好一帧: {out}"
         );
     }
 
@@ -2929,6 +3490,42 @@ mod tests {
     fn rewrite_returns_none_for_non_json() {
         let body = Bytes::from_static(b"not json");
         assert!(rewrite_model_field(&body, "x").is_none());
+    }
+
+    #[test]
+    fn decode_request_body_zstd_gzip_roundtrip_and_passthrough() {
+        // Codex 大请求体用 zstd 压缩;解压后必须还原明文 JSON,否则 resolver 解析不出 model
+        // (映射失效)+ 不支持 zstd 的上游(grok cli-chat-proxy)把压缩字节当非 JSON 拒(MOC-299)。
+        use std::io::Write;
+        let json: &[u8] = br#"{"model":"gpt-5.5","input":[],"stream":true}"#;
+
+        // zstd 往返
+        let z = zstd::stream::encode_all(std::io::Cursor::new(json), 3).unwrap();
+        assert_ne!(z.as_slice(), json, "确是压缩过的");
+        assert_eq!(
+            decode_request_body("zstd", &Bytes::from(z)).as_deref(),
+            Some(json),
+            "zstd 解压必须还原明文"
+        );
+
+        // gzip 往返
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(json).unwrap();
+        let g = enc.finish().unwrap();
+        assert_eq!(
+            decode_request_body("gzip", &Bytes::from(g)).as_deref(),
+            Some(json),
+            "gzip 解压必须还原明文"
+        );
+
+        // 未知编码 / 损坏字节 → None(caller 保留原 body 透传,零回归)
+        assert!(decode_request_body("br", &Bytes::from_static(json)).is_none());
+        assert!(decode_request_body("identity", &Bytes::from_static(json)).is_none());
+        assert!(decode_request_body("", &Bytes::from_static(json)).is_none());
+        assert!(
+            decode_request_body("zstd", &Bytes::from_static(b"not-actually-zstd")).is_none(),
+            "损坏 zstd 字节解压失败应返 None、不 panic"
+        );
     }
 
     #[test]

@@ -24,11 +24,9 @@
 //!     response.content_part.done
 //!   [if reasoning:]
 //!     response.reasoning_summary_part.added  ← summary_index=0
-//!     response.reasoning_summary_text.delta  ← 增量(summary 通道,旧版兼容)
-//!     response.reasoning_text.delta          ← 增量(content 通道,v26.608+ 渲染)
+//!     response.reasoning_summary_text.delta  ← 增量(summary 通道,官方 v26.623 实测唯一渲染通道)
 //!     response.reasoning_summary_text.done
 //!     response.reasoning_summary_part.done
-//!     response.reasoning_text.done           ← content 通道完毕
 //!   [if function_call:]
 //!     response.function_call_arguments.delta  ← 一次性 emit 完整 args(Gemini 不增量)
 //!     response.function_call_arguments.done
@@ -39,8 +37,9 @@
 //!
 //! Gemini → Responses 字段映射:
 //! - `candidates[].content.parts[].text` (thought≠true) → output_text.delta
-//! - `candidates[].content.parts[].text` (thought=true) → reasoning_summary_text.delta(summary 通道)
-//!   + reasoning_text.delta(content 通道,v26.608+ 渲染);双发兼容新旧版 Codex
+//! - `candidates[].content.parts[].text` (thought=true) → reasoning_summary_text.delta
+//!   (单发 summary 通道;官方 v26.623 实测 summary-only 正常显示,双发 content 通道
+//!   会致同一思考块重复更新闪烁,已移除)
 //! - `candidates[].content.parts[].functionCall {name, args}` → function_call output_item
 //!   (args 序列化成 JSON string 灌进 function_call_arguments.delta)
 //! - `candidates[].groundingMetadata` → output_text.annotation.added(在 message 内)
@@ -209,6 +208,10 @@ pub struct GeminiToResponsesConverter {
     /// P0-E:已 close 的非 message/reasoning/function_call 类 items
     /// (image_generation_call / 等扩展 type),emit_completed 也按 output_index 排序
     closed_other_items: Vec<(u32, Value)>,
+    /// close_message 时暂存的 message done 事件(per-block close 时 `has_seen_tool_calls`
+    /// 可能还没到终态 —— functionCall part 可能在 text part 之后才出现)。
+    /// 收尾侧 `emit_completed` flush 时按 [`message_phase`] 定终态 phase 再 emit。
+    pending_message_done: Vec<(u32, Value)>,
     /// [MOC-210] proxy 出图履约从合成 `_casRevisedPrompt` part 暂存的 prompt,
     /// 紧随其后的 inlineData → emit_inline_data 取用填 revised_prompt 后清空。
     pending_image_prompt: Option<String>,
@@ -300,6 +303,7 @@ impl GeminiToResponsesConverter {
             closed_messages: Vec::new(),
             closed_reasonings: Vec::new(),
             closed_other_items: Vec::new(),
+            pending_message_done: Vec::new(),
             pending_image_prompt: None,
             has_seen_tool_calls: false,
             final_finish_reason: None,
@@ -1051,6 +1055,7 @@ impl GeminiToResponsesConverter {
         // 旧实现假设 reasoning < message < function_calls 顺序固定,但 Gemini 多轮
         // text→fc→text 序列会破这条假设。
         let mut all_items: Vec<(u32, Value)> = Vec::new();
+        self.flush_pending_message_done(out);
         all_items.extend(self.closed_messages.drain(..));
         all_items.extend(self.closed_reasonings.drain(..));
         all_items.extend(self.closed_other_items.drain(..));
@@ -1176,6 +1181,10 @@ impl GeminiToResponsesConverter {
         let item_id = format!("msg_{}", synthesize_id());
         let output_index = self.next_output_index;
         self.next_output_index += 1;
+        // [MOC-295] open 时一律发 `commentary`(临时):此刻本响应的工具调用可能还没
+        // 出现(Gemini 流里 text→functionCall 交错),若发 final_answer 会在工具轮的
+        // 文本开始时提前折叠。权威 phase 由收尾侧 `emit_completed` flush pending done
+        // 时按 `has_seen_tool_calls` 给出。
         emit_event(
             out,
             &mut self.sequence_number,
@@ -1185,6 +1194,7 @@ impl GeminiToResponsesConverter {
                 "output_index": output_index,
                 "item": {
                     "type": "message",
+                    "phase": "commentary",
                     "id": item_id,
                     "status": "in_progress",
                     "role": "assistant",
@@ -1287,6 +1297,9 @@ impl GeminiToResponsesConverter {
                 },
             }),
         );
+        // [MOC-295] 不在此 emit `output_item.done`:close_message 时 functionCall
+        // part 可能在后续才出现,`has_seen_tool_calls` 此刻不一定终态。暂存 item,
+        // 等收尾侧 `emit_completed` flush 时按 `message_phase()` 给权威 phase 再 emit。
         let item = json!({
             "type": "message",
             "id": msg.item_id,
@@ -1298,17 +1311,42 @@ impl GeminiToResponsesConverter {
                 "annotations": msg.annotations_acc,
             }],
         });
-        emit_event(
-            out,
-            &mut self.sequence_number,
-            "response.output_item.done",
-            json!({
-                "type": "response.output_item.done",
-                "output_index": msg.output_index,
-                "item": item.clone(),
-            }),
-        );
-        self.closed_messages.push((msg.output_index, item));
+        self.pending_message_done.push((msg.output_index, item));
+    }
+
+    /// assistant message item 的 `phase`(harmony 通道语义):本响应含工具调用
+    /// → `commentary`(铺垫/中间叙述,Codex 折叠进 "Working");否则 `final_answer`
+    /// (最终答复,展开留下)。仅在收尾侧(`emit_completed` flush pending done)调用 ——
+    /// `has_seen_tool_calls` 此时已终态。注意不能用 `final_finish_reason`——
+    /// Gemini finishReason 恒为 STOP,不区分工具轮。
+    fn message_phase(&self) -> &'static str {
+        if self.has_seen_tool_calls {
+            "commentary"
+        } else {
+            "final_answer"
+        }
+    }
+
+    /// 收尾侧 flush pending message done:遍历 `pending_message_done`,给每条
+    /// message item 注入权威 `phase`(`message_phase()`),emit `output_item.done`,
+    /// 然后移入 `closed_messages` 供 envelope `output[]` 使用。
+    fn flush_pending_message_done(&mut self, out: &mut Vec<u8>) {
+        let phase = self.message_phase();
+        let pending = std::mem::take(&mut self.pending_message_done);
+        for (output_index, mut item) in pending {
+            item["phase"] = json!(phase);
+            emit_event(
+                out,
+                &mut self.sequence_number,
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": item.clone(),
+                }),
+            );
+            self.closed_messages.push((output_index, item));
+        }
     }
 
     // ───── reasoning item ─────
@@ -1359,7 +1397,11 @@ impl GeminiToResponsesConverter {
             }
             None => return,
         };
-        // summary 通道(保留,兼容旧版渲染)
+        // [单发 summary 通道] 实测官方 gpt-5.5(v26.623)reasoning 只发
+        // `reasoning_summary_text.delta`(不发 content 通道 `reasoning_text.delta`),
+        // 思考照常显示——当前 Codex 靠 summary 通道渲染。原双发(额外 content 通道)
+        // 会让 Codex 对同一思考块重复更新 → 整段闪烁重渲染,与 chat converter 同步
+        // 去掉 content 通道(见 responses/converter.rs emit_reasoning_delta 注释)。
         emit_event(
             out,
             &mut self.sequence_number,
@@ -1369,22 +1411,6 @@ impl GeminiToResponsesConverter {
                 "item_id": item_id,
                 "output_index": output_index,
                 "summary_index": 0,
-                "delta": delta,
-            }),
-        );
-        // [verify content 通道] 新版 Codex(v26.608+)渲染思考块认 reasoning_text
-        // (content_index),GPT 直连走此通道(本地 session 实证:GPT reasoning
-        // summary:[] 却正常显示);transfer 此前只发 summary→被新版废弃不渲染。
-        // 双发 content 对齐 GPT,summary 留作旧版兼容。
-        emit_event(
-            out,
-            &mut self.sequence_number,
-            "response.reasoning_text.delta",
-            json!({
-                "type": "response.reasoning_text.delta",
-                "item_id": item_id,
-                "output_index": output_index,
-                "content_index": 0,
                 "delta": delta,
             }),
         );
@@ -1421,28 +1447,16 @@ impl GeminiToResponsesConverter {
                 },
             }),
         );
-        // [verify content 通道] 对齐 GPT:补发 reasoning_text.done(content_index)
-        emit_event(
-            out,
-            &mut self.sequence_number,
-            "response.reasoning_text.done",
-            json!({
-                "type": "response.reasoning_text.done",
-                "item_id": rs.item_id,
-                "output_index": rs.output_index,
-                "content_index": 0,
-                "text": rs.text_acc,
-            }),
-        );
+        // [单发 summary 通道] 不再补发 content 通道 `reasoning_text.done`
+        // (对齐官方、消除重渲染,见 emit_reasoning_delta 处注释)。
         // [MOC-218 第三关] reasoning **item** 不带 `content` / `encrypted_content`:
         // OpenAI Responses 后端对 input 里 reasoning item 硬校验 `content` 数组
         // 长度必须 0(`array_above_max_length`,真 GPT 自家 rollout item 形态即
         // `{type, summary, encrypted_content}` 无 content)、`encrypted_content`
         // 假值有 MOC-13 invalid_encrypted_content 前科(null 行为未定义,缺失
         // 最安全)。item 会被 Codex 持久化进会话历史,切真 GPT 时原样上发 ——
-        // 必须出生即合规。当轮渲染不受影响:新版(v26.608+)读 SSE
-        // `reasoning_text.delta` content 通道事件(上方保留双发,MOC-203),
-        // 实证 GPT 直连 summary:[] 仍正常显示 = 渲染靠事件流不靠 item 字段。
+        // 必须出生即合规。当轮渲染靠 summary 通道 SSE 事件,不靠 item 字段
+        // (实证官方 v26.623 summary-only 正常显示)。
         let item = json!({
             "type": "reasoning",
             "status": "completed",
@@ -2887,21 +2901,16 @@ mod tests {
         let r = output.iter().find(|i| i["type"] == "reasoning").unwrap();
         assert_eq!(r["summary"][0]["text"], "thinking step");
 
-        // [MOC-203] content 通道双发(v26.608+ 渲染):delta/done + envelope content
-        assert!(names.contains(&"response.reasoning_text.delta".into()));
-        assert!(names.contains(&"response.reasoning_text.done".into()));
-        let text_done = events
-            .iter()
-            .map(|s| parse_event(s.as_str()))
-            .find(|(n, _)| n == "response.reasoning_text.done")
-            .unwrap();
-        assert_eq!(text_done.1["content_index"], 0);
-        // gemini 不注入 **Thinking** header,content 通道 = 原始思考文本
-        assert_eq!(text_done.1["text"], "thinking step");
+        // [单发 summary 通道] content 通道 reasoning_text.* 已移除(实测官方
+        // v26.623 summary-only 正常显示;双发致同一思考块重复更新闪烁)
+        assert!(
+            !names.contains(&"response.reasoning_text.delta".into())
+                && !names.contains(&"response.reasoning_text.done".into()),
+            "content 通道 reasoning_text 事件应已移除"
+        );
         // [MOC-218 第三关] item 不带 content / encrypted_content:OpenAI 后端
         // 对 input reasoning item 硬校验 content 数组长度 0,假 encrypted 有
-        // MOC-13 前科;content 通道只走 SSE 事件(上方断言),item 持久化形态
-        // 必须出生即合规(切真 GPT 历史原样上发)。
+        // MOC-13 前科;item 持久化形态必须出生即合规(切真 GPT 历史原样上发)。
         assert!(r.get("content").is_none(), "reasoning item 不得带 content");
         assert!(
             r.get("encrypted_content").is_none(),

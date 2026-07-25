@@ -4,14 +4,24 @@
 //   - gemini-cli                → /api/gemini-oauth/*
 //   - antigravity               → /api/antigravity-oauth/*
 //   - trae                      → /api/trae-oauth/*        (需 ?providerId=<id>,多账号按 provider 条目隔离)
+//   - workbuddy                 → /api/workbuddy-oauth/*   (需 ?providerId=<id>,单 provider 内**账号池**)
 // login 为长阻塞:POST 后端开系统浏览器授权,直到回调完成/取消才返回。
 import { api } from './http'
 
-export type OAuthKind = 'zai' | 'bigmodel' | 'gemini' | 'antigravity' | 'trae'
+export type OAuthKind =
+  | 'zai'
+  | 'bigmodel'
+  | 'gemini'
+  | 'antigravity'
+  | 'trae'
+  | 'workbuddy'
+  | 'qoder'
+  | 'grokBuild'
 
 export interface OAuthStatus {
   loggedIn: boolean
   email?: string
+  nickname?: string
 }
 
 // trae 按 provider 条目 keying(同设备多账号指纹隔离),需传 providerId;其余 kind 忽略 providerId。
@@ -25,9 +35,22 @@ function endpoint(kind: OAuthKind, providerId?: string): { base: string; query: 
       return { base: '/api/gemini-oauth', query: '' }
     case 'antigravity':
       return { base: '/api/antigravity-oauth', query: '' }
+    case 'grokBuild':
+      // grok build 单账号(非池,不分 providerId),同 gemini/antigravity。
+      return { base: '/api/grok-build-oauth', query: '' }
+    case 'qoder':
+      return {
+        base: '/api/qoder-oauth',
+        query: `?providerId=${encodeURIComponent(providerId ?? '')}`,
+      }
     case 'trae':
       return {
         base: '/api/trae-oauth',
+        query: `?providerId=${encodeURIComponent(providerId ?? '')}`,
+      }
+    case 'workbuddy':
+      return {
+        base: '/api/workbuddy-oauth',
         query: `?providerId=${encodeURIComponent(providerId ?? '')}`,
       }
   }
@@ -47,6 +70,12 @@ export function oauthCancelLogin(kind: OAuthKind) {
   const { base } = endpoint(kind)
   return api('DELETE', `${base}/login/cancel`)
 }
+// [MOC-300] 手动粘 code(仅 grokBuild):xAI 授权页显示 code 让用户复制粘回,而非重定向到
+// loopback。粘回的 code 送到等待中的 login,唤醒它换 token。返回 {accepted}。
+export function oauthSubmitCode(kind: OAuthKind, code: string) {
+  const { base } = endpoint(kind)
+  return api<{ accepted: boolean; error?: string }>('POST', `${base}/submit-code`, { code })
+}
 export function oauthLogout(kind: OAuthKind, providerId?: string) {
   const { base, query } = endpoint(kind, providerId)
   return api('DELETE', `${base}/logout${query}`)
@@ -57,3 +86,43 @@ export function oauthClaimPending(kind: OAuthKind, providerId: string) {
   const { base, query } = endpoint(kind, providerId)
   return api<{ claimed: boolean }>('POST', `${base}/claim${query}`)
 }
+
+// ── 账号池(单 provider 多账号,额度守护自动切换)—— workbuddy / qoder 共用 ──────
+// 一个 provider 维护账号池:status 列所有账号 + 当前服务账号;login 加账号;
+// account 移除单账号;switch 手动切当前服务账号。各 provider 只是 endpoint base 不同。
+export interface PoolAccount {
+  uid: string
+  display?: string // 账号人类可读标签,取不到时前端退回短 uid
+  nickname?: string
+  isActive: boolean // 当前服务账号(sticky)
+  exhausted: boolean // 额度低于守护阈值、当前被跳过
+  exhaustedUntil: number
+}
+export interface PoolStatus {
+  loggedIn: boolean
+  accounts: PoolAccount[]
+}
+const poolQ = (providerId: string, uid?: string) =>
+  `?providerId=${encodeURIComponent(providerId)}` +
+  (uid ? `&uid=${encodeURIComponent(uid)}` : '')
+export function poolStatus(kind: OAuthKind, providerId: string) {
+  const { base } = endpoint(kind, providerId)
+  return api<PoolStatus>('GET', `${base}/status${poolQ(providerId)}`)
+}
+export function poolRemoveAccount(kind: OAuthKind, providerId: string, uid: string) {
+  const { base } = endpoint(kind, providerId)
+  return api('DELETE', `${base}/account${poolQ(providerId, uid)}`)
+}
+export function poolSwitchAccount(kind: OAuthKind, providerId: string, uid: string) {
+  const { base } = endpoint(kind, providerId)
+  return api('POST', `${base}/switch${poolQ(providerId, uid)}`)
+}
+
+// workbuddy 旧别名(保留既有调用点不变)。
+export type WorkbuddyAccount = PoolAccount
+export type WorkbuddyPoolStatus = PoolStatus
+export const workbuddyPoolStatus = (providerId: string) => poolStatus('workbuddy', providerId)
+export const workbuddyRemoveAccount = (providerId: string, uid: string) =>
+  poolRemoveAccount('workbuddy', providerId, uid)
+export const workbuddySwitchAccount = (providerId: string, uid: string) =>
+  poolSwitchAccount('workbuddy', providerId, uid)

@@ -43,6 +43,10 @@ pub struct DesktopConfigTarget {
     /// 从 provider `reviewModelSlot` 读;透传给 catalog 生成写每个 entry 的
     /// `auto_review_model_override`,让审查脱钩主模型走该槽位的现有映射。
     pub review_model_slot: Option<String>,
+    /// [correctness review HIGH] 是否 QoderWork provider(authScheme qoder_oauth)。透传给
+    /// `ApplyConfig.is_qoder`,让 catalog 只在 qoder 上下文解析 qoder 网关 key 的 reasoning/context,
+    /// 避免 `auto` 等通用别名撞 WorkBuddy 等同名 model。见 [`provider_is_qoder`]。
+    pub is_qoder: bool,
 }
 
 /// [MOC-69] 给 antigravity provider 构建 model id → displayName 反查表(JSON object),
@@ -63,6 +67,77 @@ fn antigravity_display_names(api_format_lower: &str) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// provider 是否为 QoderWork(authScheme `qoder_oauth` 及别名)。qoder 网关 key 含通用别名
+/// (`auto`/`l`,与 WorkBuddy 撞名),catalog 的 reasoning 档 + context 只在 qoder provider 上下文里
+/// 解析(透传 `ApplyConfig.is_qoder`),见 registry::qoder_catalog::is_qoder_auth_scheme。
+fn provider_is_qoder(provider: &Value) -> bool {
+    let auth = provider
+        .get("authScheme")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    codex_app_transfer_registry::qoder_catalog::is_qoder_auth_scheme(auth)
+}
+
+/// QoderWork(authScheme `qoder_oauth`):Codex catalog id = 网关原始 key(gm51model 等),picker
+/// 直接显示会露机器名 → 从 [`qoder_catalog`] 建 `{key: 显示名}` 覆盖(GLM-5.2 / DeepSeek-V4-Pro …)。
+/// [MOC-297] 显示名带 Credit 折扣倍率后缀(`GLM-5.2 · 0.6×`),让 Codex picker 像 QoderWork
+/// 客户端一样展示折扣;`Auto` 等无固定倍率的模型只显示名字(见 `QoderModel::display_name_with_rate`)。
+fn qoder_display_names(provider: &Value) -> Value {
+    if !provider_is_qoder(provider) {
+        return Value::Null;
+    }
+    let mut map = serde_json::Map::new();
+    for m in codex_app_transfer_registry::qoder_catalog::QODER_MODELS {
+        map.insert(m.key.to_string(), Value::String(m.display_name_with_rate()));
+    }
+    Value::Object(map)
+}
+
+/// provider 是否为 WorkBuddy(腾讯 CodeBuddy)。两条 preset 识别方式不同:
+/// - `workbuddy-login`:authScheme=`workbuddy_oauth` → 按 authScheme 认;
+/// - `workbuddy`(API key):authScheme=`bearer`(与普通 OpenAI 共用,authScheme 认不出)→ 按
+///   baseUrl host `copilot.tencent.com` 认(WorkBuddy 网关 host 唯一)。
+fn provider_is_workbuddy(provider: &Value) -> bool {
+    let auth = provider
+        .get("authScheme")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if codex_app_transfer_registry::is_workbuddy_auth_scheme(auth) {
+        return true;
+    }
+    provider
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .and_then(|u| reqwest::Url::parse(u.trim()).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "copilot.tencent.com")
+}
+
+/// WorkBuddy:Codex catalog id = 网关 model id(`glm-5.2` 等),picker 直接显示露原始 id 且无
+/// 倍率 → 从 [`workbuddy_catalog`] 建 `{key: "显示名 · 倍率×"}` 覆盖(`GLM-5.2 · 0.79×` …)。
+/// [MOC-289] 纯展示:只改 picker 显示名,不动路由 / reasoning / context。
+fn workbuddy_display_names(provider: &Value) -> Value {
+    if !provider_is_workbuddy(provider) {
+        return Value::Null;
+    }
+    codex_app_transfer_registry::workbuddy_catalog_display_names()
+}
+
+/// 按 provider 选 Codex catalog 的 `display_name` 覆盖表:qoder(authScheme)→ WorkBuddy
+/// (authScheme / host)→ antigravity(apiFormat);三者互斥,都不命中返 `Null`(catalog 用
+/// 模型 id 本身)。
+fn model_display_names_for_provider(provider: &Value, api_format_lower: &str) -> Value {
+    let qoder = qoder_display_names(provider);
+    if !qoder.is_null() {
+        return qoder;
+    }
+    let workbuddy = workbuddy_display_names(provider);
+    if !workbuddy.is_null() {
+        return workbuddy;
+    }
+    antigravity_display_names(api_format_lower)
 }
 
 pub fn desktop_config_target_for_provider(
@@ -111,8 +186,9 @@ pub fn desktop_config_target_for_provider(
         mode: "local_proxy",
         proxy_port,
         codex_network_access,
-        model_display_names: antigravity_display_names(&api_format_lower),
+        model_display_names: model_display_names_for_provider(provider, &api_format_lower),
         review_model_slot: provider_review_model_slot(provider),
+        is_qoder: provider_is_qoder(provider),
     }
 }
 
@@ -197,6 +273,7 @@ fn apply_desktop_target_impl(
             default_model: &target.default_model,
             model_mappings: Some(&target.model_mappings),
             model_capabilities: Some(&target.model_capabilities),
+            is_qoder: target.is_qoder,
             model_display_names: Some(&target.model_display_names),
             review_model_slot: target.review_model_slot.as_deref(),
             app_version: APP_VERSION,
@@ -874,6 +951,81 @@ mod tests {
         {
             let _ = writeln!(f, "{}", payload);
         }
+    }
+
+    #[test]
+    fn qoder_provider_target_display_names_carry_credit_rate() {
+        // [MOC-297] 真实 QoderWork provider(authScheme=qoder_oauth,apiFormat=openai_chat)经
+        // desktop_config_target_for_provider 后,model_display_names 带 Credit 倍率后缀,供 Codex
+        // picker 显折扣(GLM-5.2 · 0.6×);Auto 无固定倍率只显示名字;非 qoder 走 antigravity/Null。
+        let mut cfg = config_with_secret();
+        let provider = json!({
+            "id": "qoder-cn",
+            "name": "QoderWork CN",
+            "baseUrl": "https://gateway.qoder.com.cn",
+            "authScheme": "qoder_oauth",
+            "apiFormat": "openai_chat",
+            "models": {"default": "auto", "gpt_5_5": "gm51model"},
+        });
+        let target = desktop_config_target_for_provider(&mut cfg, &provider, Some(19090));
+        let names = &target.model_display_names;
+        assert_eq!(names["gm51model"], "GLM-5.2 · 0.6×");
+        assert_eq!(names["qmodel"], "Qwen3.7-Plus · 0.1×");
+        assert_eq!(names["mmodel"], "MiniMax-M2.7 · 0.2×");
+        assert_eq!(names["auto"], "Auto"); // 无倍率 → 只名字
+        assert_eq!(names.as_object().unwrap().len(), 9);
+        assert!(target.is_qoder, "qoder provider 应置 is_qoder");
+    }
+
+    #[test]
+    fn workbuddy_provider_target_display_names_carry_credit_rate() {
+        // [MOC-289] WorkBuddy 两条 preset 都要认出:
+        // ① account-login(authScheme=workbuddy_oauth);② API-key(authScheme=bearer,靠 host
+        // copilot.tencent.com)。model_display_names 带 Credit 倍率(GLM-5.2 · 0.79×);Auto 无倍率。
+        let check = |provider: Value, label: &str| {
+            let mut cfg = config_with_secret();
+            let target = desktop_config_target_for_provider(&mut cfg, &provider, Some(19090));
+            let names = &target.model_display_names;
+            assert_eq!(names["glm-5.2"], "GLM-5.2 · 0.79×", "{label}");
+            assert_eq!(
+                names["deepseek-v4-pro"], "Deepseek-V4-Pro · 0.16×",
+                "{label}"
+            );
+            assert_eq!(names["hy3-preview"], "Hy3 preview · 0.04×", "{label}");
+            assert_eq!(names["auto"], "Auto", "{label}"); // 无倍率 → 只名字
+            assert_eq!(names.as_object().unwrap().len(), 10, "{label}");
+        };
+        // ① 账号登录路(authScheme)
+        check(
+            json!({
+                "id": "wb-login", "name": "WorkBuddy（Login）",
+                "baseUrl": "https://copilot.tencent.com/v2",
+                "authScheme": "workbuddy_oauth", "apiFormat": "openai_chat",
+                "models": {"default": "deepseek-v4-pro"},
+            }),
+            "workbuddy-login",
+        );
+        // ② API-key 路(authScheme=bearer → 靠 host copilot.tencent.com 认)
+        check(
+            json!({
+                "id": "wb-apikey", "name": "WorkBuddy（APIKEY）",
+                "baseUrl": "https://copilot.tencent.com/v2",
+                "authScheme": "bearer", "apiFormat": "openai_chat",
+                "models": {"default": "deepseek-v4-pro"},
+            }),
+            "workbuddy-apikey",
+        );
+
+        // 普通 bearer OpenAI(非 copilot host)→ 不认 WorkBuddy(Null,零回归)
+        let mut cfg = config_with_secret();
+        let plain = json!({
+            "id": "plain", "name": "Plain OpenAI",
+            "baseUrl": "https://api.example.com/v1",
+            "authScheme": "bearer", "apiFormat": "openai_chat",
+            "models": {"default": "gpt-4o"},
+        });
+        let t = desktop_config_target_for_provider(&mut cfg, &plain, Some(19090));
+        assert!(t.model_display_names.get("glm-5.2").is_none());
     }
 
     #[test]

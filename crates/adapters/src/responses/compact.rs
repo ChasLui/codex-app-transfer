@@ -41,7 +41,8 @@
 //!   (`codex-rs/core/src/compact.rs:262`)。
 
 use bytes::Bytes;
-use codex_app_transfer_registry::{compact_disable_thinking_wire, Provider};
+use codex_app_transfer_registry::qoder_catalog::is_qoder_auth_scheme;
+use codex_app_transfer_registry::{compact_disable_thinking_wire_scoped, Provider};
 use futures_util::stream::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::{json, Value};
@@ -273,25 +274,15 @@ pub(crate) fn strip_compaction_trigger(body: &[u8]) -> Result<Vec<u8>, AdapterEr
         .map_err(|e| AdapterError::Internal(format!("compact v2 body re-serialize: {e}")))
 }
 
-/// 把 Codex CLI 的 `CompactionInput` JSON 改写成上游 `/chat/completions` 请求体。
-///
-/// 策略(v2.0.12 调整):
-/// - **注入 `COMPACT_SUMMARIZATION_PROMPT` 作为最后一条 user message**(append
-///   到 input 数组末尾),而不是 instructions/system。原因:
-///   * 第三方 provider 对 user 服从度普遍 > system,structured prompt 更被尊重
-///   * 避免 system prompt cache 截断 / 去重(部分 provider 把超长 system 截短)
-///   * 对齐 Codex CLI 自家做法(`compact.rs::build_compact_request` 把 prompt
-///     当 `UserInput::Text` 注入)
-/// - 保留 `input` 数组(原对话历史),交给现有 `responses_body_to_chat_body_for_provider`
-///   做 ResponseItem → ChatMessage 转换、merge consecutive、tool call repair、vision 剥离等
-/// - `stream = false`(上游回完整 chat completion JSON,不是 SSE)
-/// - 丢弃 `instructions`(摘要任务不应受原任务 system prompt 影响)
-/// - 保留 `tools`(`ensure_thinking_tool_call_reasoning` 的 `has_tool_loop`
-///   检测需要,且第三方 provider 看到 tools 字段不会 400)
-pub(crate) fn build_compact_chat_request(
+/// [MOC-299] 抽出 [`build_compact_chat_request`] 的前半段:把 Codex `CompactionInput`
+/// JSON 构造成**合成 Responses body**(normalize input → strip `type=reasoning` → 算
+/// `reconstruct_history` → append summarize prompt → 建 `{model, input, stream:false,
+/// max_output_tokens, (透传) reasoning / tools / previous_response_id}`)。chat 路径
+/// ([`build_compact_chat_request`])与 responses-wire 路径([`build_compact_responses_body`])
+/// 共享此前半段;逻辑与抽出前逐字一致。返回 `(synthetic_responses_body, reconstruct_history)`。
+fn build_compact_synthetic_responses_body(
     body_bytes: &[u8],
-    provider: &Provider,
-) -> Result<Vec<u8>, AdapterError> {
+) -> Result<(Value, bool), AdapterError> {
     let parsed: Value = serde_json::from_slice(body_bytes)
         .map_err(|e| AdapterError::BadRequest(format!("compact body 不是合法 JSON: {e}")))?;
     let model = parsed.get("model").cloned().unwrap_or(Value::Null);
@@ -404,6 +395,69 @@ pub(crate) fn build_compact_chat_request(
         synthetic_responses_body["previous_response_id"] = Value::String(prev_id.clone());
     }
 
+    Ok((synthetic_responses_body, reconstruct_history))
+}
+
+/// [MOC-299] responses-wire 本地 compaction:合成摘要 body 直接发上游 /responses(不转 chat)。
+/// 用于 api_format=responses 但上游无 Codex compaction 能力的第三方(grok)。stream:false,
+/// 上游回完整 JSON,响应侧复用 build_compact_v2_response_plan / build_compact_response_plan。
+pub(crate) fn build_compact_responses_body(body_bytes: &[u8]) -> Result<Vec<u8>, AdapterError> {
+    let (mut synthetic_responses_body, reconstruct_history) =
+        build_compact_synthetic_responses_body(body_bytes)?;
+    if reconstruct_history {
+        // responses-wire 无本地 session cache 重建(grok store=false 恒发 inline 历史,不该到这)。
+        // 防御性 fail-fast → Codex 回退改发 inline 历史重试。[silent-failure M3] 该分支留痕便于诊断;
+        // 「Codex 对此 400 是否真自愈」尚未实测坐实(followup),但空历史产空摘要更糟,故 fail-fast。
+        tracing::warn!(
+            "compact responses-wire 命中不支持分支(空 inline 历史 + previous_response_id),fail-fast 让 Codex 回退 inline"
+        );
+        return Err(AdapterError::Internal(
+            "compact responses-wire: empty inline history + previous_response_id unsupported; Codex retries with inline".into(),
+        ));
+    }
+    // **摘要请求必须禁工具调用**:responses-wire 上游(grok)看到 tools 会**去调工具而非产出文本
+    // 摘要** —— 真机实证(2026-07-07):带 tools 的摘要请求 grok output = [reasoning, function_call×4]
+    // 无 message → `extract_compact_summary_text` 抽不到 → "missing summary text"。修法 = 保留 tools
+    // 但 `tool_choice:"none"`(grok output = [reasoning, message])。**真 compaction(完整
+    // SUMMARIZATION_PROMPT + 真历史)实测摘要 6696 字符,远超 quality gate 的 800 门槛**(那个曾担心的
+    // 532 是「一句话」短探针产物、非真 compaction);responses-wire 路径质量门槛无需特调。**不能删 tools**:
+    // grok 约束「tool_choice 存在必须有 tools 陪」,删 tools 留 tool_choice → 400 "tool_choice set but
+    // no tools",故仅在 body 确有非空 tools 时才加 tool_choice=none(无 tools 时 grok 本就不会调,跳过)。
+    if let Some(obj) = synthetic_responses_body.as_object_mut() {
+        let has_tools = obj
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if has_tools {
+            obj.insert("tool_choice".to_owned(), json!("none"));
+        }
+    }
+    serde_json::to_vec(&synthetic_responses_body)
+        .map_err(|e| AdapterError::Internal(format!("re-serialize compact responses body: {e}")))
+}
+
+/// 把 Codex CLI 的 `CompactionInput` JSON 改写成上游 `/chat/completions` 请求体。
+///
+/// 策略(v2.0.12 调整):
+/// - **注入 `COMPACT_SUMMARIZATION_PROMPT` 作为最后一条 user message**(append
+///   到 input 数组末尾),而不是 instructions/system。原因:
+///   * 第三方 provider 对 user 服从度普遍 > system,structured prompt 更被尊重
+///   * 避免 system prompt cache 截断 / 去重(部分 provider 把超长 system 截短)
+///   * 对齐 Codex CLI 自家做法(`compact.rs::build_compact_request` 把 prompt
+///     当 `UserInput::Text` 注入)
+/// - 保留 `input` 数组(原对话历史),交给现有 `responses_body_to_chat_body_for_provider`
+///   做 ResponseItem → ChatMessage 转换、merge consecutive、tool call repair、vision 剥离等
+/// - `stream = false`(上游回完整 chat completion JSON,不是 SSE)
+/// - 丢弃 `instructions`(摘要任务不应受原任务 system prompt 影响)
+/// - 保留 `tools`(`ensure_thinking_tool_call_reasoning` 的 `has_tool_loop`
+///   检测需要,且第三方 provider 看到 tools 字段不会 400)
+pub(crate) fn build_compact_chat_request(
+    body_bytes: &[u8],
+    provider: &Provider,
+) -> Result<Vec<u8>, AdapterError> {
+    let (synthetic_responses_body, reconstruct_history) =
+        build_compact_synthetic_responses_body(body_bytes)?;
+
     // MOC-190: compact 转换不保留最新 tool 全文(压缩历史)。set→convert→reset(即使 Err 也 reset)。
     super::request::set_compact_no_keep_recent(true);
     // [MOC-243] reconstruct_history 时走 with_session 变体 + global session cache,
@@ -440,9 +494,28 @@ pub(crate) fn build_compact_chat_request(
     super::request::set_compact_no_keep_recent(false);
     let chat_body = conversion?;
     let chat_body = enforce_compact_chat_message_budget(chat_body);
-    let chat_body = inject_compact_disable_thinking_if_supported(chat_body);
+    let mut chat_body = inject_compact_disable_thinking_if_supported(chat_body, provider);
+    // 流式-only 网关(见 [`compact_requires_streaming`])的 compact chat 请求也必须 stream:true,
+    // 否则上游拒(WorkBuddy 网关回 11101 "Non-stream chat request is currently not supported")。
+    // 响应侧 collect_and_wrap_compact_body 自动检测 SSE 重组回非流式 chat completion,统一走下游
+    // 摘要解析,故此处只需翻转请求侧 stream 标志。
+    if compact_requires_streaming(provider) {
+        if let Some(obj) = chat_body.as_object_mut() {
+            obj.insert("stream".to_string(), json!(true));
+        }
+    }
     serde_json::to_vec(&chat_body)
         .map_err(|e| AdapterError::Internal(format!("re-serialize compact body: {e}")))
+}
+
+/// 流式 compact **扩展点** —— 返回该 provider 的 autocompact chat 请求是否必须走流式
+/// (`stream:true` + SSE 响应)。某些上游网关**只收流式** chat completions(非流式直接拒,
+/// 如 WorkBuddy / 腾讯 CodeBuddy 网关回 11101),它们的 compact 请求也必须流式。
+///
+/// **加新的「流式-only」provider:只在此函数登记一条判定即可** —— 响应侧由
+/// [`reassemble_chat_sse_to_completion`] 自动检测 SSE 并重组,无需逐 provider 改响应处理。
+fn compact_requires_streaming(provider: &Provider) -> bool {
+    provider.base_url.contains("copilot.tencent.com")
 }
 
 /// 按 chat body 的 `model` 字段查 `compact_thinking_policy` 注册表,命中即注入
@@ -452,13 +525,21 @@ pub(crate) fn build_compact_chat_request(
 /// `codex_app_transfer_registry::compact_thinking_policy` 模块顶部文档。
 /// 本函数只做 "查表 + 注入" 两步,**不在此处** inline 任何 provider / model 判定 —
 /// 加新模型走"加 registry entry + 加 registry 单测"路径,无需改本文件。
-fn inject_compact_disable_thinking_if_supported(mut chat_body: Value) -> Value {
+///
+/// `provider` 用于 scope QoderWork 的网关 key(`auto`/`gm51model` 等含通用别名,与 WorkBuddy 撞名):
+/// 只有 qoder provider(authScheme qoder_oauth)才把这些 key 解析成 qoder disable_wire
+/// (`reasoning_effort=none`),非 qoder provider 的同名 model 不受影响(correctness review HIGH)。
+fn inject_compact_disable_thinking_if_supported(
+    mut chat_body: Value,
+    provider: &Provider,
+) -> Value {
     let model_id = chat_body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
-    if let Some(wire) = compact_disable_thinking_wire(&model_id) {
+    let is_qoder = is_qoder_auth_scheme(&provider.auth_scheme);
+    if let Some(wire) = compact_disable_thinking_wire_scoped(&model_id, is_qoder) {
         wire.inject(&mut chat_body);
     }
     chat_body
@@ -681,7 +762,7 @@ fn omitted_user_excerpts(groups: &[Vec<Value>], max: usize) -> Vec<String> {
     excerpts
 }
 
-fn message_text(message: &Value) -> String {
+pub(crate) fn message_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => {
@@ -806,6 +887,49 @@ pub(crate) fn build_compact_response_plan(
     })
 }
 
+/// 把上游 `/chat/completions` 的**流式 SSE** 响应重组成等价的**非流式 chat completion
+/// JSON**（`choices[0].message.content` = 累积的 `delta.content`）。流式-only 网关
+/// （见 [`compact_requires_streaming`]）的 compact 复用本函数 —— **自动检测**：`buf` 不是
+/// SSE（普通非流式 JSON）时返 `None`，调用方原样走非流式解析，故对其它 provider 是 no-op。
+///
+/// compact 摘要只取 assistant 文本，故只累积 `choices[0].delta.content`，忽略 tool_calls /
+/// role 等；`data: [DONE]` 终止。解析不出任何 chunk 也返 `None`（当作非 SSE 兜底）。
+fn reassemble_chat_sse_to_completion(buf: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(buf).ok()?;
+    // 自动检测：SSE 以 `data:` 行开头（允许前置空白）；非 SSE 直接返 None。
+    if !text.trim_start().starts_with("data:") {
+        return None;
+    }
+    let mut content = String::new();
+    let mut saw_chunk = false;
+    for line in text.lines() {
+        let Some(payload) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        saw_chunk = true;
+        if let Some(piece) = chunk
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str())
+        {
+            content.push_str(piece);
+        }
+    }
+    if !saw_chunk {
+        return None;
+    }
+    serde_json::to_vec(&json!({
+        "choices": [{ "message": { "role": "assistant", "content": content } }]
+    }))
+    .ok()
+}
+
 async fn collect_and_wrap_compact_body(
     upstream_status: StatusCode,
     mut upstream_stream: ByteStream,
@@ -826,6 +950,10 @@ async fn collect_and_wrap_compact_body(
         // (Codex CLI 收到非 2xx 会显示原始 body)。
         return Ok(buf);
     }
+
+    // 流式-only 网关(stream:true)回的是 SSE;自动检测并重组成等价非流式 chat completion
+    // JSON 再走下面统一解析。非 SSE(普通非流式 JSON)时返 None、原样解析(对其它 provider no-op)。
+    let buf = reassemble_chat_sse_to_completion(&buf).unwrap_or(buf);
 
     let parsed: Value = serde_json::from_slice(&buf).map_err(|e| {
         let preview: String = String::from_utf8_lossy(&buf).chars().take(500).collect();
@@ -889,6 +1017,20 @@ fn extract_compact_summary_text(parsed: &Value) -> Option<String> {
         let text: String = parts
             .iter()
             .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    // responses(非流式 JSON):output[] 里 message item 的 output_text(跳过 reasoning item)
+    if let Some(output) = root.get("output").and_then(|v| v.as_array()) {
+        let text: String = output
+            .iter()
+            .filter(|it| it.get("type").and_then(|t| t.as_str()) == Some("message"))
+            .filter_map(|it| it.get("content").and_then(|c| c.as_array()))
+            .flatten()
+            .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("output_text"))
             .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
             .collect();
         if !text.is_empty() {
@@ -1281,6 +1423,69 @@ mod tests {
         };
         p.models.insert("default".into(), "mimo-v2.5".into());
         p
+    }
+
+    // ── 流式-only 网关 compact(MOC-288)────────────────────────────────
+
+    fn workbuddy_provider() -> Provider {
+        let mut p = make_provider();
+        p.base_url = "https://copilot.tencent.com/v2".into();
+        p.api_format = "openai_chat".into();
+        p.models.insert("default".into(), "deepseek-v4-pro".into());
+        p
+    }
+
+    #[test]
+    fn compact_requires_streaming_matches_streaming_only_gateway_host() {
+        assert!(compact_requires_streaming(&workbuddy_provider()));
+        assert!(!compact_requires_streaming(&make_provider())); // example.com → false
+    }
+
+    #[test]
+    fn build_compact_chat_request_sets_stream_true_only_for_streaming_only_gateway() {
+        let body = serde_json::to_vec(&json!({
+            "model": "deepseek-v4-pro",
+            "input": [{"type":"message","role":"user","content":"hi"}]
+        }))
+        .unwrap();
+        // 流式-only 网关 → stream:true
+        let out = build_compact_chat_request(&body, &workbuddy_provider()).expect("build compact");
+        let chat: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            chat.get("stream"),
+            Some(&json!(true)),
+            "WorkBuddy(流式-only)compact 必须 stream:true"
+        );
+        // 普通 openai_chat provider → 不翻 stream(保持非流式)
+        let mut normal = make_provider();
+        normal.api_format = "openai_chat".into();
+        let out2 = build_compact_chat_request(&body, &normal).expect("build compact normal");
+        let chat2: Value = serde_json::from_slice(&out2).unwrap();
+        assert_ne!(
+            chat2.get("stream"),
+            Some(&json!(true)),
+            "非流式-only provider 不应被翻成 stream:true"
+        );
+    }
+
+    #[test]
+    fn reassemble_chat_sse_to_completion_accumulates_delta_content() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
+                   data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n\
+                   data: [DONE]\n\n";
+        let out = reassemble_chat_sse_to_completion(sse.as_bytes())
+            .expect("SSE 应重组出 chat completion");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v.pointer("/choices/0/message/content")
+                .and_then(|x| x.as_str()),
+            Some("Hello")
+        );
+        // 重组结果能被现有 summary 抽取器直接认出(下游解析不变)
+        assert_eq!(extract_compact_summary_text(&v).as_deref(), Some("Hello"));
+        // 非 SSE(普通非流式 JSON)→ None,调用方原样走非流式解析(对其它 provider no-op)
+        let json_body = br#"{"choices":[{"message":{"content":"x"}}]}"#;
+        assert!(reassemble_chat_sse_to_completion(json_body).is_none());
     }
 
     #[test]
@@ -2092,6 +2297,143 @@ mod tests {
         assert_eq!(
             extract_compact_summary_text(&json!({"candidates": [{"content": {"parts": []}}]})),
             None
+        );
+    }
+
+    #[test]
+    fn extract_compact_summary_text_handles_responses_output_shape() {
+        // [MOC-299] responses(非流式 JSON):output[] 里 message item 的 output_text
+        // 抽出,reasoning item 跳过。
+        let resp = json!({
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "S"}
+                ]}
+            ]
+        });
+        assert_eq!(
+            extract_compact_summary_text(&resp).as_deref(),
+            Some("S"),
+            "应从 output message 的 output_text 抽出,忽略 reasoning item"
+        );
+        // 上游把 responses 裹在 {"response": {...}} 里(root 已 unwrap)也覆盖。
+        let wrapped = json!({"response": {"output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "W"}]}
+        ]}});
+        assert_eq!(extract_compact_summary_text(&wrapped).as_deref(), Some("W"));
+    }
+
+    #[test]
+    fn build_compact_responses_body_strips_v2_trigger_and_injects_summarize_prompt() {
+        // [MOC-299] responses-wire 本地 compaction:V2 body(input 末尾 compaction_trigger)
+        // → detect V2 → strip trigger → 注入 summarize prompt、stream:false,产出普通
+        // /responses 摘要请求(不转 chat)。
+        let body = json!({
+            "model": "grok-build",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "hello grok"}
+                ]},
+                {"type": "compaction_trigger"}
+            ],
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        // 普通 /responses + input 含 compaction_trigger → V2。
+        assert_eq!(detect_compact("/responses", &bytes), Some(CompactKind::V2));
+        let stripped = strip_compaction_trigger(&bytes).unwrap();
+        let out = build_compact_responses_body(&stripped).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        let input = parsed["input"].as_array().unwrap();
+        // compaction_trigger 已剥。
+        assert!(
+            !input.iter().any(|it| it["type"] == "compaction_trigger"),
+            "compaction_trigger 必须被剥掉"
+        );
+        // 最后一条是注入的 summarize prompt(user message,responses 形态 content 是字符串)。
+        let last = input.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CONTEXT CHECKPOINT"),
+            "必须注入 summarize prompt(含 'CONTEXT CHECKPOINT')"
+        );
+        // 历史 message 保留。
+        assert!(input.iter().any(|it| it["type"] == "message"
+            && it["content"]
+                .as_array()
+                .map(|c| c.iter().any(|p| p["text"] == "hello grok"))
+                .unwrap_or(false)));
+        // stream:false(走上游普通非流式 /responses),max_output_tokens 透传。
+        assert_eq!(parsed["stream"], false);
+        assert_eq!(parsed["max_output_tokens"].as_u64(), Some(20_000));
+    }
+
+    #[test]
+    fn build_compact_responses_body_sets_tool_choice_none_when_tools_present() {
+        // [review gap1] 核心修复:body 带非空 tools 时必须注入 tool_choice:"none"(否则 grok 去调
+        // 工具而非产摘要),且 tools 仍保留(删 tools 会撞 grok "tool_choice set but no tools")。
+        let body = json!({
+            "model": "grok-build",
+            "input": [{"type":"message","role":"user","content":"hi"}],
+            "tools": [{"type":"function","name":"exec_command","parameters":{"type":"object"}}],
+        });
+        let out = build_compact_responses_body(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            parsed["tool_choice"], "none",
+            "有 tools 时注入 tool_choice:none"
+        );
+        assert!(
+            parsed["tools"].as_array().is_some_and(|a| !a.is_empty()),
+            "tools 保留、不删"
+        );
+    }
+
+    #[test]
+    fn build_compact_responses_body_no_tool_choice_when_no_tools() {
+        // [review gap2] grok 约束 tool_choice 必须有 tools 陪:无 tools 时**不能**加 tool_choice。
+        let body =
+            json!({"model":"grok-build","input":[{"type":"message","role":"user","content":"hi"}]});
+        let out = build_compact_responses_body(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            parsed.get("tool_choice").is_none(),
+            "无 tools 不加 tool_choice"
+        );
+    }
+
+    #[test]
+    fn build_compact_responses_body_errs_on_empty_inline_history_with_prev_id() {
+        // [review gap3] 空 inline input + previous_response_id → fail-fast Err(让 Codex 回退 inline,
+        // 不产空摘要)。
+        let body = json!({
+            "model": "grok-build",
+            "input": [],
+            "previous_response_id": "resp_x",
+        });
+        assert!(
+            build_compact_responses_body(&serde_json::to_vec(&body).unwrap()).is_err(),
+            "空历史 + prev_id 必须 Err"
+        );
+    }
+
+    #[test]
+    fn extract_compact_summary_text_returns_none_for_reasoning_and_function_call_only() {
+        // [review gap4] 那个正是触发 tool_choice 修法的真机失败形状:output 只有 reasoning +
+        // function_call、无 message → 抽不到摘要 → None(绝不把 reasoning 的 summary_text 当摘要)。
+        let resp = json!({
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking about summary"}]},
+                {"type": "function_call", "name": "exec_command", "arguments": "{}", "call_id": "c1"}
+            ]
+        });
+        assert_eq!(
+            extract_compact_summary_text(&resp),
+            None,
+            "无 message → None,不误把 reasoning summary 当摘要"
         );
     }
 

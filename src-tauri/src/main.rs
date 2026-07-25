@@ -5,6 +5,7 @@
 
 mod admin;
 mod anyrouter_quota;
+mod codex_chat_model_injector;
 mod codex_plugin_unlocker;
 mod codex_quota_injector;
 mod codex_real_account;
@@ -12,6 +13,7 @@ mod codex_stash_injector;
 mod codex_theme_injector;
 mod deepseek_quota;
 mod glm_quota;
+mod grok_build_quota;
 mod kimi_code_quota;
 mod kimi_session;
 mod macos_dock;
@@ -23,6 +25,7 @@ mod opencode_go_quota;
 mod opencode_session;
 mod provider_quota;
 mod proxy_runner;
+mod qoder_quota;
 #[cfg(target_os = "macos")]
 mod single_instance;
 mod system_proxy;
@@ -32,6 +35,7 @@ mod trae_quota;
 mod web_session_quota;
 #[cfg(target_os = "windows")]
 mod windows_msix;
+mod workbuddy_quota;
 
 use std::sync::Arc;
 
@@ -221,6 +225,11 @@ fn main() {
             // + proxy rate limit 快照,经 CDP 推进 Codex Environment 卡片。
             // 开关关 / CDP 不可达时 tick 内静默跳过,常驻无负担。
             tauri::async_runtime::spawn(codex_quota_injector::run_quota_daemon());
+
+            // [MOC-323] Quick Chat 模型名注入 daemon:每 tick 读 settings.chatCustomModelEnabled
+            // + 活动 provider,经 CDP 把硬编码的 GPT-5.x picker 标签 relabel 成实际调用的自定义
+            // 模型(provider.models.default)。开关关 → 推 remove 还原;CDP 不可达时静默跳过。
+            tauri::async_runtime::spawn(codex_chat_model_injector::run_chat_model_daemon());
 
             // 草稿暂存(Stash)注入 daemon:每 tick 读 settings.codexStashEnabled,经 CDP 推
             // 幂等注入(composer 工具栏 push/pop 按钮 + Usage 下方 Stash 面板)。独立于额度开关;
@@ -717,6 +726,53 @@ fn main() {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         handlers::antigravity_oauth::wait_for_login_epoch_complete(target_epoch),
+                    )
+                    .await
+                });
+            }
+            // 同理取消 in-flight WorkBuddy(腾讯 CodeBuddy)账号登录:user 登录期间退出 app 时,
+            // 等 in-flight 登录真跑完,避免后台轮询残留 + auth 在退出过程中完成致 ghost 凭证落盘
+            // (codex review P2,与 trae/zai/antigravity 对齐)。
+            let wb_outcome = handlers::workbuddy_oauth::cancel_in_flight_login();
+            if let (true, Some(target_epoch)) = (wb_outcome.cancelled, wb_outcome.cancelled_epoch) {
+                tracing::info!(target_epoch, "app exit: cancelled in-flight workbuddy OAuth login");
+                let _ = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        handlers::workbuddy_oauth::wait_for_login_epoch_complete(target_epoch),
+                    )
+                    .await
+                });
+            }
+            // 同理取消 in-flight QoderWork(阿里 Qoder)账号登录:此前 qoder 漏接这套 app-exit 取消
+            // (gemini/zai/trae/antigravity/workbuddy 都有),用户登 qoder 期间退出 app 时后台轮询残留 +
+            // auth 在退出过程完成致 ghost 凭证落盘。机器(cancel_in_flight_login + wait_for_login_epoch_complete)
+            // 已在 qoder_oauth handler,补接线(与 antigravity/workbuddy 对齐)。
+            let qoder_outcome = handlers::qoder_oauth::cancel_in_flight_login();
+            if let (true, Some(target_epoch)) =
+                (qoder_outcome.cancelled, qoder_outcome.cancelled_epoch)
+            {
+                tracing::info!(target_epoch, "app exit: cancelled in-flight qoder OAuth login");
+                let _ = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        handlers::qoder_oauth::wait_for_login_epoch_complete(target_epoch),
+                    )
+                    .await
+                });
+            }
+            // [AI review P2] 同理取消 in-flight grok-build device flow 登录:此前 grok 漏接这套
+            // app-exit 取消(gemini/zai/trae/antigravity/workbuddy/qoder 都有),用户登 grok 期间退出
+            // app 时后台轮询残留 + auth 在退出过程完成致 grok-build-oauth.json ghost 凭证落盘。
+            let grok_outcome = handlers::grok_build_oauth::cancel_in_flight_login();
+            if let (true, Some(target_epoch)) =
+                (grok_outcome.cancelled, grok_outcome.cancelled_epoch)
+            {
+                tracing::info!(target_epoch, "app exit: cancelled in-flight grok-build OAuth login");
+                let _ = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        handlers::grok_build_oauth::wait_for_login_epoch_complete(target_epoch),
                     )
                     .await
                 });

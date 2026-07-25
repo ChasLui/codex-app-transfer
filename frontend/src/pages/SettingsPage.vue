@@ -247,6 +247,9 @@ const restoreCodexOnExit = toggle('restoreCodexOnExit', true)
 const autoWakeCodexPet = toggle('autoWakeCodexPet', true)
 const codexQuotaEnabled = toggle('codexQuotaEnabled', false)
 const codexStashEnabled = toggle('codexStashEnabled', false)
+// [MOC-323] Chat(经典 ChatGPT 对话)接入自定义模型:默认开。翻动需重启 Codex 生效
+// (启动时经 open --env 注入守卫补丁 + CODEX_API_BASE_URL,把 Chat 对话路由进本地 proxy)。
+const chatCustomModelEnabled = toggle('chatCustomModelEnabled', true)
 const codexNetworkAccess = toggle('codexNetworkAccess', false)
 const exposeAllProviderModels = toggle('exposeAllProviderModels', false)
 const showGrayProviders = toggle('showGrayProviders', false)
@@ -584,6 +587,11 @@ function onPort(key: 'proxyPort' | 'adminPort', e: Event) {
   const v = Number((e.target as HTMLInputElement).value)
   if (Number.isFinite(v) && v > 0) void persist({ [key]: v })
 }
+// WorkBuddy 账号池配额守护阈值:剩余积分低于此值自动切换账号(默认 20)。
+function onWbThreshold(e: Event) {
+  const v = Number((e.target as HTMLInputElement).value)
+  if (Number.isFinite(v) && v >= 0) void persist({ workbuddyQuotaGuardThreshold: v })
+}
 // 更新地址写死本仓库(不可自定义);后端 DEFAULT_UPDATE_URL 同样指向它
 const UPDATE_REPO_URL = 'https://github.com/Cmochance/codex-app-transfer'
 </script>
@@ -641,8 +649,29 @@ const UPDATE_REPO_URL = 'https://github.com/Cmochance/codex-app-transfer'
     </SettingsGroup>
 
     <SettingsGroup :title="t('settings.groupCodexIntegration')">
+      <!-- [code-review M3] Chat 自定义模型仅 macOS 实现(chat_launch_env 只对 macos 注入
+           NODE_OPTIONS/CODEX_API_BASE_URL);非 macOS 开了也空转 → gate 到 macOS,避免误导。 -->
+      <SettingsRow
+        v-if="isMac"
+        :title="t('settings.chatCustomModelEnabled')"
+        :description="t('settings.chatCustomModelEnabledHint')"
+      >
+        <AppSwitch v-model="chatCustomModelEnabled" />
+      </SettingsRow>
       <SettingsRow :title="t('settings.codexQuotaEnabled')" :description="t('settings.codexQuotaEnabledHint')">
         <AppSwitch v-model="codexQuotaEnabled" />
+      </SettingsRow>
+      <SettingsRow
+        :title="t('settings.workbuddyQuotaGuardThreshold')"
+        :description="t('settings.workbuddyQuotaGuardThresholdHint')"
+      >
+        <input
+          type="number"
+          class="settings-num"
+          :value="store.num('workbuddyQuotaGuardThreshold', 20)"
+          min="0"
+          @change="onWbThreshold"
+        />
       </SettingsRow>
       <SettingsRow :title="t('settings.codexStashEnabled')" :description="t('settings.codexStashEnabledHint')">
         <AppSwitch v-model="codexStashEnabled" />

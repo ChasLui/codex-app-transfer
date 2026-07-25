@@ -1192,12 +1192,16 @@ fn convert_tool_search_to_chat_function() {
     assert_eq!(tools.len(), 1, "tool_search 应转成 1 个 chat function tool");
     assert_eq!(tools[0]["type"], "function");
     assert_eq!(tools[0]["function"]["name"], "tool_search");
+    let description = tools[0]["function"]["description"].as_str().unwrap();
     assert!(
-        tools[0]["function"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("BM25"),
+        description.contains("BM25"),
         "description 应完整透传 BM25 关键词"
+    );
+    // [MOC-296] 上游原文之后必须追加「按名补搜」规则(被点名未注入的连接器工具,
+    // 模型须先 exact-name 补搜再判不可用;Linear get_issue 案)。
+    assert!(
+        description.ends_with(tools::TOOL_SEARCH_BY_NAME_HINT),
+        "description 末尾应追加按名补搜规则"
     );
     let params = &tools[0]["function"]["parameters"];
     assert_eq!(params["type"], "object");
@@ -1217,7 +1221,11 @@ fn convert_tool_search_with_empty_description_does_not_panic() {
     let tools = out["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["function"]["name"], "tool_search");
-    assert_eq!(tools[0]["function"]["description"], "");
+    // [MOC-296] 空 description 也追加按名补搜规则(此时 description = 规则本身)。
+    assert_eq!(
+        tools[0]["function"]["description"],
+        tools::TOOL_SEARCH_BY_NAME_HINT
+    );
     assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
 }
 
@@ -4578,4 +4586,123 @@ fn custom_tool_call_output_with_image_lifts_to_user_message() {
     );
     let all = serde_json::to_string(messages).unwrap();
     assert!(!all.contains("__cas_tool_images"), "wire 不得含侧信道字段");
+}
+
+// ── GLM 文本款视觉判定(glm-5.2 漏判修复)──
+
+fn glm_provider(model: &str) -> Provider {
+    let mut p = provider(
+        "zhipu",
+        "GLM",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+    );
+    p.models.insert("default".into(), model.into());
+    p.api_format = "openai_chat".into();
+    p
+}
+
+#[test]
+fn is_glm_text_only_model_classifies_text_vs_vision() {
+    // 文本款(含漏判的 glm-5.2)→ true
+    for m in [
+        "glm-5.2",
+        "glm-5",
+        "glm-5-turbo",
+        "glm-5.1",
+        "glm-4.7",
+        "glm-4.6",
+        "glm-4.5",
+        "glm-4",
+        "glm-4-plus",
+        "glm-air",
+        "glm-4.5-air",
+        "GLM-5.2",
+    ] {
+        assert!(is_glm_text_only_model(m), "{m} 应判纯文本");
+    }
+    // 视觉款(版本号后紧跟 v)→ false(不当纯文本,保留图)
+    for m in [
+        "glm-5v",
+        "glm-5v-turbo",
+        "glm-4.5v",
+        "glm-4.6v",
+        "glm-4v",
+        "glm-4.1v-thinking",
+    ] {
+        assert!(!is_glm_text_only_model(m), "{m} 是视觉款,不应判纯文本");
+    }
+    // 非 GLM → false
+    for m in ["deepseek-v4-pro", "gpt-5.5", "", "vglm-5"] {
+        assert!(!is_glm_text_only_model(m), "{m} 非 GLM,不应判纯文本");
+    }
+}
+
+#[test]
+fn glm_5_2_strips_image_url_no_longer_treated_as_vision() {
+    // 回归:glm-5.2 含图请求必须剥掉 image_url(否则发往 bigmodel 文本端点 → 拒/断流、会话毒化)。
+    let req = vision_request_for("glm-5.2");
+    assert!(
+        !image_url_kept(&req, &glm_provider("glm-5.2")),
+        "glm-5.2 是文本旗舰,必须 strip image_url"
+    );
+    // glm-5 / glm-5-turbo 同样
+    for m in ["glm-5", "glm-5-turbo", "glm-5.1"] {
+        let req = vision_request_for(m);
+        assert!(
+            !image_url_kept(&req, &glm_provider(m)),
+            "{m} 必须 strip image_url"
+        );
+    }
+}
+
+#[test]
+fn glm_vision_variant_keeps_image_url() {
+    // glm-5v(视觉款)→ 保留 image_url(不误伤,视觉能力正常)。
+    let req = vision_request_for("glm-5v");
+    assert!(
+        image_url_kept(&req, &glm_provider("glm-5v")),
+        "glm-5v 是视觉款,应保留 image_url"
+    );
+}
+
+#[test]
+fn moc233_folded_tool_output_is_byte_stable_across_turns() {
+    // MOC-233 核心不变式:同一 (call_id, 内容) 的大 tool 输出,每轮被折叠成的历史消息必须**字节完全一致**。
+    // 否则 GLM / WorkBuddy 等按 Chat Completions messages 前缀做 prompt cache 的上游会从首条折叠消息起永久
+    // miss —— 旧实现每轮 new_artifact_id()(纳秒+计数)使 `Artifact ID:` 行每轮变,命中率从 ~95% 塌到 ~33%。
+    let store = crate::responses::artifact_store::ToolArtifactStore::new(
+        16,
+        std::time::Duration::from_secs(60),
+    );
+    // 超过 TOOL_OUTPUT_INLINE_MAX_CHARS(4000)才会触发折叠。
+    let raw = format!(
+        "Chunk ID: edd94a\nWall time: 0.0s\nOutput:\n{}",
+        "X".repeat(8000)
+    );
+
+    let turn_a = normalize_tool_output_for_context_with_store(
+        Some("call_5bc14df1"),
+        Value::String(raw.clone()),
+        Some(&store),
+    );
+    let turn_b = normalize_tool_output_for_context_with_store(
+        Some("call_5bc14df1"),
+        Value::String(raw.clone()),
+        Some(&store),
+    );
+
+    assert!(
+        turn_a.contains("[Tool output stored outside model context]"),
+        "超阈值大输出应被折叠"
+    );
+    assert_eq!(
+        turn_a, turn_b,
+        "同一折叠消息跨轮必须字节一致(MOC-233 前缀缓存前提)"
+    );
+    // 折叠文本里只应有一个稳定的 Artifact ID。
+    let ids: std::collections::HashSet<&str> = turn_a
+        .lines()
+        .filter_map(|line| line.strip_prefix("Artifact ID: "))
+        .collect();
+    assert_eq!(ids.len(), 1, "只应有一个稳定 artifact id");
 }

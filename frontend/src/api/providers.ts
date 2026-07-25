@@ -32,12 +32,20 @@ const ICON_MAP: Record<string, IconSpec> = {
   aistudio: { logo: 'assets/providers/google-ai-studio.png' },
   generativelanguage: { logo: 'assets/providers/google-ai-studio.png' },
   'grok-web': { logo: 'assets/providers/grok.svg' },
+  'grok-build': { logo: 'assets/providers/grok.svg' },
   anyrouter: { logo: 'assets/providers/anyrouter.png' },
   // OpenCode Go(opencode.ai)官方 favicon(深底白 O logo);无其它 provider 字符串含 opencode,无歧义
   opencode: { logo: 'assets/providers/opencode.svg' },
   // Trae(字节 TRAE SOLO CN);id/baseUrl 含 trae,无其它 provider 含此串,无歧义。
   // Phase 1 用 bootstrap 图标兜底(真实 logo 留 polish follow-up)。
   trae: { icon: 'bi-lightning-charge-fill' },
+  // WorkBuddy(腾讯 CodeBuddy);workbuddy / workbuddy-login 两个 provider 的 id/name 均含
+  // workbuddy,无其它 provider 含此串,无歧义。官方品牌标(从 WorkBuddy.app renderer 提取的
+  // logo-workbuddy.svg,64×64 方形带渐变)。
+  workbuddy: { logo: 'assets/providers/workbuddy.svg' },
+  // QoderWork CN(阿里 Qoder);preset id `qoder-login` / name「QoderWork CN」/ baseUrl
+  // gateway.qoder.com.cn 均含 `qoder`,无其它 provider 含此串,无歧义。官方 app 图标(icon-128.png,128²)。
+  qoder: { logo: 'assets/providers/qoder.png' },
 }
 
 // 逐字移植 computeIcon: 拼 id+name+baseUrl+apiFormat → normalize(_/空格→-)→ 子串匹配 ICON_MAP
